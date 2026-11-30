@@ -42,6 +42,7 @@ interface SpeechRecognitionLike {
   interimResults: boolean;
   onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript?: string }>> }) => void) | null;
   onerror: (() => void) | null;
+  onend: (() => void) | null;
   start: () => void;
   stop: () => void;
 }
@@ -133,6 +134,8 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
   const recognizedTranscriptRef = useRef<string>('');
+  // Resolves when the browser speech recognizer has delivered its final results.
+  const speechEndedRef = useRef<Promise<void> | null>(null);
   const refAudioRef = useRef<HTMLAudioElement | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
@@ -254,9 +257,13 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
           }
         ).webkitSpeechRecognition;
 
+      speechEndedRef.current = null;
       if (SpeechRecognitionCtor) {
         try {
           const recognition = new SpeechRecognitionCtor();
+          speechEndedRef.current = new Promise<void>((resolve) => {
+            recognition.onend = () => resolve();
+          });
           recognition.lang = selectedLang;
           recognition.continuous = true;
           recognition.interimResults = false;
@@ -275,6 +282,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
           recognition.start();
         } catch {
           speechRecRef.current = null;
+          speechEndedRef.current = null;
         }
       }
 
@@ -291,6 +299,15 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
 
         try {
           const audioDataUrl = await blobToDataUrl(blob);
+          // SpeechRecognition delivers its final result *after* stop() is called. Wait
+          // briefly for it, otherwise the transcript is always empty and the server's
+          // offline text fallback has nothing to parse when Gemini is slow.
+          if (speechEndedRef.current) {
+            await Promise.race([
+              speechEndedRef.current,
+              new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+            ]);
+          }
           const speechTranscript = recognizedTranscriptRef.current.trim();
           const payload = {
             audioDataUrl,

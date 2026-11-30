@@ -70,9 +70,14 @@ export function extractBase64FromDataUrl(dataUrl: string): {
   base64: string;
   mimeType: string;
 } {
-  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-  if (match) {
-    return { mimeType: match[1], base64: match[2] };
+  // Data URLs may carry MIME parameters, e.g. "data:audio/webm;codecs=opus;base64,...."
+  // (Chrome/Edge/Android MediaRecorder). Split on the first comma instead of assuming
+  // the header is exactly "<type>;base64".
+  const commaIdx = dataUrl.indexOf(',');
+  if (dataUrl.startsWith('data:') && commaIdx !== -1) {
+    const header = dataUrl.slice('data:'.length, commaIdx);
+    const mimeType = header.split(';')[0].trim() || 'audio/webm';
+    return { mimeType, base64: dataUrl.slice(commaIdx + 1) };
   }
   return { mimeType: 'audio/webm', base64: dataUrl };
 }
