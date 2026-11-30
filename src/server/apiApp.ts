@@ -1,13 +1,67 @@
 import express from 'express';
 import {
   BOLNOTE_MODEL,
+  extractChildVisitFromImageWithGemini,
   extractChildVisitWithGemini,
   getZeroKeyHttpResponse,
   isAuthGeminiError,
   isGeminiKeyConfigured,
+  isGroqKeyConfigured,
   ZeroKeyStartupError,
 } from './bolnoteAiCore.js';
-import type { ChildVisitDraft, RosterChild, SupportedLangCode } from '../core/types.js';
+import {
+  getLanguageOption,
+  isSupportedLanguageId,
+  type ChildVisitDraft,
+  type ReadbackMode,
+  type RosterChild,
+  type SupportedLanguageId,
+} from '../core/types.js';
+
+function parseFormOutputLanguage(raw: unknown): SupportedLanguageId {
+  return isSupportedLanguageId(raw) ? raw : 'en';
+}
+
+function parseReadbackMode(raw: unknown): ReadbackMode {
+  if (raw === 'match_spoken') return 'match_spoken';
+  return isSupportedLanguageId(raw) ? raw : 'match_spoken';
+}
+
+function parseCustomVocabulary(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => String(item ?? '').trim()).filter(Boolean).slice(0, 60);
+}
+
+function handleExtractionError(res: express.Response, err: unknown, routeTag: string): void {
+  if (err instanceof ZeroKeyStartupError) {
+    res.status(err.httpStatus).json(err.payload);
+    return;
+  }
+
+  const rawMessage = err instanceof Error ? err.message : 'Failed to extract visit';
+  console.error(routeTag, rawMessage);
+  if (isAuthGeminiError(err)) {
+    res.status(401).json({
+      code: 'API_KEY_INVALID',
+      error:
+        'Gemini API key is invalid or unauthorized. Please verify GEMINI_API_KEY in your environment variables.',
+    });
+    return;
+  }
+  let friendly = rawMessage;
+  try {
+    const parsed = JSON.parse(rawMessage) as { error?: { message?: string } };
+    if (parsed?.error?.message) {
+      friendly = parsed.error.message;
+    }
+  } catch {
+    // Keep rawMessage when not JSON
+  }
+  res.status(502).json({
+    code: 'EXTRACTION_FAILED',
+    error: friendly,
+  });
+}
 
 export function createApiApp(): express.Express {
   const app = express();
@@ -20,6 +74,7 @@ export function createApiApp(): express.Express {
       app: 'BolNote',
       model: BOLNOTE_MODEL,
       apiKeyConfigured: isGeminiKeyConfigured(),
+      groqConfigured: isGroqKeyConfigured(),
     });
   });
 
@@ -35,6 +90,9 @@ export function createApiApp(): express.Express {
       mimeType?: unknown;
       transcript?: unknown;
       language?: unknown;
+      formOutputLanguage?: unknown;
+      readbackMode?: unknown;
+      customVocabulary?: unknown;
       roster?: unknown;
       activeDraft?: unknown;
     };
@@ -43,12 +101,12 @@ export function createApiApp(): express.Express {
     const mimeType = typeof body.mimeType === 'string' ? body.mimeType : undefined;
     const transcript = typeof body.transcript === 'string' ? body.transcript : undefined;
     const language =
-      body.language === 'hi-IN' ||
-      body.language === 'mr-IN' ||
-      body.language === 'ta-IN' ||
-      body.language === 'or-IN'
-        ? (body.language as SupportedLangCode)
+      typeof body.language === 'string' && body.language.trim()
+        ? getLanguageOption(body.language).id
         : undefined;
+    const formOutputLanguage = parseFormOutputLanguage(body.formOutputLanguage);
+    const readbackMode = parseReadbackMode(body.readbackMode);
+    const customVocabulary = parseCustomVocabulary(body.customVocabulary);
     const roster = Array.isArray(body.roster) ? (body.roster as RosterChild[]) : [];
     const activeDraft =
       body.activeDraft && typeof body.activeDraft === 'object'
@@ -69,38 +127,61 @@ export function createApiApp(): express.Express {
         mimeType,
         transcript,
         language,
+        formOutputLanguage,
+        readbackMode,
+        customVocabulary,
         roster,
         activeDraft,
       });
       res.json(result);
     } catch (err: unknown) {
-      if (err instanceof ZeroKeyStartupError) {
-        res.status(err.httpStatus).json(err.payload);
-        return;
-      }
+      handleExtractionError(res, err, '[BolNote /api/extract]');
+    }
+  });
 
-      const rawMessage = err instanceof Error ? err.message : 'Failed to extract voice note';
-      console.error('[BolNote /api/extract]', rawMessage);
-      if (isAuthGeminiError(err)) {
-        res.status(401).json({
-          code: 'API_KEY_INVALID',
-          error: 'Gemini API key is invalid or unauthorized. Please verify GEMINI_API_KEY in your environment variables.',
-        });
-        return;
-      }
-      let friendly = rawMessage;
-      try {
-        const parsed = JSON.parse(rawMessage) as { error?: { message?: string } };
-        if (parsed?.error?.message) {
-          friendly = parsed.error.message;
-        }
-      } catch {
-        // Keep rawMessage when not JSON
-      }
-      res.status(502).json({
-        code: 'EXTRACTION_FAILED',
-        error: friendly,
+  app.post('/api/extract-image', async (req, res) => {
+    if (!isGeminiKeyConfigured()) {
+      const zeroKey = getZeroKeyHttpResponse();
+      res.status(zeroKey.statusCode).json(zeroKey.body);
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      imageBase64?: unknown;
+      mimeType?: unknown;
+      formOutputLanguage?: unknown;
+      readbackMode?: unknown;
+      customVocabulary?: unknown;
+      roster?: unknown;
+    };
+
+    const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType : undefined;
+    const formOutputLanguage = parseFormOutputLanguage(body.formOutputLanguage);
+    const readbackMode = parseReadbackMode(body.readbackMode);
+    const customVocabulary = parseCustomVocabulary(body.customVocabulary);
+    const roster = Array.isArray(body.roster) ? (body.roster as RosterChild[]) : [];
+
+    if (!imageBase64) {
+      res.status(400).json({
+        code: 'EMPTY_IMAGE',
+        error: 'Please upload or capture a clear photo of the scale or register.',
       });
+      return;
+    }
+
+    try {
+      const result = await extractChildVisitFromImageWithGemini({
+        imageBase64,
+        mimeType,
+        formOutputLanguage,
+        readbackMode,
+        customVocabulary,
+        roster,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      handleExtractionError(res, err, '[BolNote /api/extract-image]');
     }
   });
 

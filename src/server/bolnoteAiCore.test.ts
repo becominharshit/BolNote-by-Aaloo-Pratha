@@ -2,13 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { GenerateContentResponse } from '@google/genai';
 import {
+  detectLanguageFromText,
+  extractChildVisitFromImageWithGemini,
+  extractChildVisitWithGemini,
   generateContentWithModelFallback,
   getZeroKeyHttpResponse,
   parseHinglishVisitFallback,
   runResilientBolNoteExtraction,
+  transcribeAudioWithGroqWhisper,
   ZeroKeyStartupError,
 } from './bolnoteAiCore.js';
 import { SEED_ROSTER } from '../core/seedData.js';
+import { resolveSpeechLocale, SUPPORTED_LANGUAGES } from '../core/types.js';
 
 test('getZeroKeyHttpResponse and runResilientBolNoteExtraction preserve zero-key contract', async () => {
   const httpRes = getZeroKeyHttpResponse();
@@ -206,4 +211,174 @@ test('runResilientBolNoteExtraction does not fall back on auth errors', async ()
       ),
     (err: unknown) => Boolean(err && typeof err === 'object')
   );
+});
+
+test('supports all 12 Indian languages with Bhojpuri/Haryanvi mapped to hi-IN', () => {
+  assert.equal(SUPPORTED_LANGUAGES.length, 12);
+  assert.equal(resolveSpeechLocale('bho'), 'hi-IN');
+  assert.equal(resolveSpeechLocale('mr'), 'mr-IN');
+  assert.equal(resolveSpeechLocale('ta'), 'ta-IN');
+  assert.equal(resolveSpeechLocale('or'), 'or-IN');
+  assert.equal(resolveSpeechLocale('en'), 'en-IN');
+
+  assert.equal(detectLanguageFromText('आरव का वजन साढ़े आठ किलो'), 'hi');
+  assert.equal(detectLanguageFromText('मुलगा आरव वजन 8.5 किलो आहे'), 'mr');
+  assert.equal(detectLanguageFromText('ஆரவ் எடை 8.5 கிலோ'), 'ta');
+  assert.equal(detectLanguageFromText('ଆରଭ ଓଜନ 8.5 କିଲୋ'), 'or');
+  assert.equal(detectLanguageFromText('Child Aarav weight 8.5 kg ration THR'), 'en');
+});
+
+test('readbackMode match_spoken preserves spoken locale while explicit readbackMode overrides it', async () => {
+  const result = parseHinglishVisitFallback({
+    transcript: 'आरव, माँ सुनीता देवी, वजन 8.5 किलो, THR दिया।',
+    roster: SEED_ROSTER,
+    formOutputLanguage: 'en',
+    readbackMode: 'match_spoken',
+  });
+
+  assert.equal(result.detectedLanguageCode, 'hi');
+  assert.equal(result.formOutputLanguage, 'en');
+  assert.equal(result.readbackLangCode, 'hi-IN');
+
+  const englishReadback = parseHinglishVisitFallback({
+    transcript: 'Aarav weight 8.5 kg ration THR',
+    roster: SEED_ROSTER,
+    formOutputLanguage: 'en',
+    readbackMode: 'en',
+  });
+  assert.equal(englishReadback.readbackLangCode, 'en-IN');
+  assert.match(englishReadback.readbackText ?? '', /Is this right\?/);
+});
+
+test('Groq Whisper helper returns null when key is missing or fetch fails and Gemini audio proceeds seamlessly', async () => {
+  const origGemini = process.env.GEMINI_API_KEY;
+  const origGroq = process.env.GROQ_API_KEY;
+
+  try {
+    delete process.env.GROQ_API_KEY;
+    const noKey = await transcribeAudioWithGroqWhisper({
+      audioBase64: Buffer.from('audio-bytes').toString('base64'),
+      mimeType: 'audio/webm',
+    });
+    assert.equal(noKey, null);
+
+    process.env.GROQ_API_KEY = 'test-groq-key';
+    const failedFetch = await transcribeAudioWithGroqWhisper({
+      audioBase64: Buffer.from('audio-bytes').toString('base64'),
+      fetchImpl: async () => {
+        throw new Error('AbortError: timed out');
+      },
+    });
+    assert.equal(failedFetch, null);
+
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    let sawAudioPart = false;
+    let promptText = '';
+    const mockResponse = {
+      functionCalls: [
+        {
+          name: 'log_child_visit',
+          args: {
+            child_name: 'Aarav',
+            mother_name: 'Sunita Devi',
+            age_group: '6m-3y',
+            weight_kg: 8.5,
+            ration_given: 'THR',
+            confidence: 0.96,
+            detected_language: 'Marathi',
+            detected_language_code: 'mr',
+            readback_hindi: 'आरव, वजन 8.5 किलो। सही है?',
+            readback_text: 'आरवचे वजन 8.5 किलो नोंदवले. बरोबर आहे का?',
+            readback_lang_code: 'mr-IN',
+          },
+        },
+      ],
+    } as unknown as GenerateContentResponse;
+
+    const extracted = await extractChildVisitWithGemini(
+      {
+        audioBase64: Buffer.from('fake-webm').toString('base64'),
+        mimeType: 'audio/webm',
+        formOutputLanguage: 'en',
+        readbackMode: 'match_spoken',
+        customVocabulary: ['Bhimpur', 'Shantibai'],
+        roster: SEED_ROSTER,
+      },
+      {
+        groqTranscribe: async () => null,
+        generateContent: async (params) => {
+          const userContent = Array.isArray(params.contents) ? params.contents[0] : undefined;
+          const parts =
+            userContent && typeof userContent === 'object' && 'parts' in userContent
+              ? (userContent.parts ?? [])
+              : [];
+          promptText = parts.map((p) => ('text' in p ? p.text ?? '' : '')).join('\n');
+          sawAudioPart = parts.some((p) => 'inlineData' in p);
+          return mockResponse;
+        },
+      }
+    );
+
+    assert.equal(sawAudioPart, true);
+    assert.match(promptText, /Bhimpur, Shantibai/);
+    assert.equal(extracted.detectedLanguageCode, 'mr');
+    assert.equal(extracted.readbackLangCode, 'mr-IN');
+    assert.equal(extracted.sttSource, 'gemini_audio');
+  } finally {
+    if (origGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origGemini;
+    if (origGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origGroq;
+  }
+});
+
+test('extractChildVisitFromImageWithGemini enforces zero-key and WHO guardrails', async () => {
+  const origGemini = process.env.GEMINI_API_KEY;
+  try {
+    delete process.env.GEMINI_API_KEY;
+    await assert.rejects(
+      () =>
+        extractChildVisitFromImageWithGemini({
+          imageBase64: 'ZmFrZQ==',
+          roster: SEED_ROSTER,
+        }),
+      (err: unknown) => err instanceof ZeroKeyStartupError && err.httpStatus === 503
+    );
+
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    const outlierRes = await extractChildVisitFromImageWithGemini(
+      {
+        imageBase64: 'data:image/jpeg;base64,ZmFrZQ==',
+        mimeType: 'image/jpeg',
+        formOutputLanguage: 'en',
+        roster: SEED_ROSTER,
+      },
+      {
+        generateContent: async () =>
+          ({
+            functionCalls: [
+              {
+                name: 'log_child_visit',
+                args: {
+                  child_name: 'Munna',
+                  age_group: '6m-3y',
+                  weight_kg: 38,
+                  ration_given: 'HCM',
+                  confidence: 0.91,
+                  readback_hindi: 'मुन्ना वजन 38 किलो। सही है?',
+                  readback_text: 'Munna weight 38 kg, HCM ration. Is this right?',
+                  readback_lang_code: 'en-IN',
+                },
+              },
+            ],
+          }) as unknown as GenerateContentResponse,
+      }
+    );
+
+    assert.equal(outlierRes.tool, 'log_child_visit');
+    assert.ok(outlierRes.guardrails.some((g) => g.code === 'WHO_WEIGHT_HIGH'));
+  } finally {
+    if (origGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origGemini;
+  }
 });

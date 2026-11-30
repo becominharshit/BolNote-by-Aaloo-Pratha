@@ -30,20 +30,74 @@ export interface GuardrailIssue {
 
 export type ExtractionSource = 'gemini' | 'local_fallback';
 
-export type SupportedLangCode = 'hi-IN' | 'mr-IN' | 'ta-IN' | 'or-IN';
+export type SupportedLanguageId =
+  | 'en'
+  | 'hi'
+  | 'mr'
+  | 'ta'
+  | 'or'
+  | 'bn'
+  | 'te'
+  | 'gu'
+  | 'kn'
+  | 'ml'
+  | 'pa'
+  | 'bho';
+
+export type SpeechLocale =
+  | 'en-IN'
+  | 'hi-IN'
+  | 'mr-IN'
+  | 'ta-IN'
+  | 'or-IN'
+  | 'bn-IN'
+  | 'te-IN'
+  | 'gu-IN'
+  | 'kn-IN'
+  | 'ml-IN'
+  | 'pa-IN';
+
+export type SupportedLangCode = SpeechLocale;
+
+export type ReadbackMode = 'match_spoken' | SupportedLanguageId;
 
 export interface LanguageOption {
-  code: SupportedLangCode;
+  id: SupportedLanguageId;
+  speechLocale: SpeechLocale;
+  code: SpeechLocale;
   nativeLabel: string;
   englishLabel: string;
 }
 
 export const SUPPORTED_LANGUAGES: readonly LanguageOption[] = [
-  { code: 'hi-IN', nativeLabel: 'हिंदी (HI)', englishLabel: 'Hindi' },
-  { code: 'mr-IN', nativeLabel: 'मराठी (MR)', englishLabel: 'Marathi' },
-  { code: 'ta-IN', nativeLabel: 'தமிழ் (TA)', englishLabel: 'Tamil' },
-  { code: 'or-IN', nativeLabel: 'ଓଡ଼ିଆ (OR)', englishLabel: 'Odia' },
+  { id: 'en', speechLocale: 'en-IN', code: 'en-IN', nativeLabel: 'English (EN)', englishLabel: 'English' },
+  { id: 'hi', speechLocale: 'hi-IN', code: 'hi-IN', nativeLabel: 'हिंदी (HI)', englishLabel: 'Hindi' },
+  { id: 'mr', speechLocale: 'mr-IN', code: 'mr-IN', nativeLabel: 'मराठी (MR)', englishLabel: 'Marathi' },
+  { id: 'ta', speechLocale: 'ta-IN', code: 'ta-IN', nativeLabel: 'தமிழ் (TA)', englishLabel: 'Tamil' },
+  { id: 'or', speechLocale: 'or-IN', code: 'or-IN', nativeLabel: 'ଓଡ଼ିଆ (OR)', englishLabel: 'Odia' },
+  { id: 'bn', speechLocale: 'bn-IN', code: 'bn-IN', nativeLabel: 'বাংলা (BN)', englishLabel: 'Bengali' },
+  { id: 'te', speechLocale: 'te-IN', code: 'te-IN', nativeLabel: 'తెలుగు (TE)', englishLabel: 'Telugu' },
+  { id: 'gu', speechLocale: 'gu-IN', code: 'gu-IN', nativeLabel: 'ગુજરાતી (GU)', englishLabel: 'Gujarati' },
+  { id: 'kn', speechLocale: 'kn-IN', code: 'kn-IN', nativeLabel: 'ಕನ್ನಡ (KN)', englishLabel: 'Kannada' },
+  { id: 'ml', speechLocale: 'ml-IN', code: 'ml-IN', nativeLabel: 'മലയാളം (ML)', englishLabel: 'Malayalam' },
+  { id: 'pa', speechLocale: 'pa-IN', code: 'pa-IN', nativeLabel: 'ਪੰਜਾਬੀ (PA)', englishLabel: 'Punjabi' },
+  { id: 'bho', speechLocale: 'hi-IN', code: 'hi-IN', nativeLabel: 'भोजपुरी / हरियाणवी (BHO)', englishLabel: 'Bhojpuri / Haryanvi' },
 ] as const;
+
+export function isSupportedLanguageId(value: unknown): value is SupportedLanguageId {
+  return typeof value === 'string' && SUPPORTED_LANGUAGES.some((lang) => lang.id === value);
+}
+
+export function getLanguageOption(id: SupportedLanguageId | string | undefined | null): LanguageOption {
+  const match = SUPPORTED_LANGUAGES.find(
+    (lang) => lang.id === id || lang.speechLocale === id
+  );
+  return match ?? SUPPORTED_LANGUAGES[0];
+}
+
+export function resolveSpeechLocale(id: SupportedLanguageId | SpeechLocale | string | undefined | null): SpeechLocale {
+  return getLanguageOption(id).speechLocale;
+}
 
 export interface ChildVisitDraft {
   id: string;
@@ -55,9 +109,13 @@ export interface ChildVisitDraft {
   ration_given: RationType;
   confidence: number;
   readback_hindi: string;
+  readbackText?: string;
+  readbackLangCode?: SpeechLocale;
+  detectedLanguage?: string;
+  detectedLanguageCode?: SupportedLanguageId;
   transcript?: string;
   sourceQueueId?: string;
-  entryMode?: 'voice' | 'manual';
+  entryMode?: 'voice' | 'manual' | 'photo';
   sourceAudioDataUrl?: string;
   recordedAt: string;
 }
@@ -100,28 +158,33 @@ export interface AskClarificationToolArgs {
   prompt_hindi: string;
 }
 
+export interface AiExtractionMetadata {
+  extractionSource?: ExtractionSource;
+  modelUsed?: string;
+  detectedLanguage?: string;
+  detectedLanguageCode?: SupportedLanguageId;
+  readbackText?: string;
+  readbackLangCode?: SpeechLocale;
+  formOutputLanguage?: SupportedLanguageId;
+  sttSource?: 'groq_whisper' | 'gemini_audio' | 'transcript';
+}
+
 export type AiToolResult =
-  | {
+  | ({
       tool: 'log_child_visit';
       args: LogChildVisitToolArgs;
       guardrails: GuardrailIssue[];
-      extractionSource?: ExtractionSource;
-      modelUsed?: string;
-    }
-  | {
+    } & AiExtractionMetadata)
+  | ({
       tool: 'patch_visit_field';
       args: PatchVisitFieldToolArgs;
       patchedDraft?: ChildVisitDraft;
       guardrails: GuardrailIssue[];
-      extractionSource?: ExtractionSource;
-      modelUsed?: string;
-    }
-  | {
+    } & AiExtractionMetadata)
+  | ({
       tool: 'ask_clarification';
       args: AskClarificationToolArgs;
       guardrails: [];
-      extractionSource?: ExtractionSource;
-      modelUsed?: string;
-    };
+    } & AiExtractionMetadata);
 
 export type ActiveScreen = 'record' | 'pending' | 'summary';

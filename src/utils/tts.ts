@@ -1,4 +1,4 @@
-import type { SupportedLangCode } from '../core/types';
+import { resolveSpeechLocale, type SpeechLocale, type SupportedLanguageId } from '../core/types';
 
 export function isSpeechSynthesisSupported(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
@@ -7,7 +7,7 @@ export function isSpeechSynthesisSupported(): boolean {
 export function speakReadback(
   text: string,
   options?: {
-    lang?: SupportedLangCode;
+    lang?: SpeechLocale | SupportedLanguageId | string;
     onStart?: () => void;
     onEnd?: () => void;
   }
@@ -16,7 +16,7 @@ export function speakReadback(
     return false;
   }
 
-  const lang: SupportedLangCode = options?.lang ?? 'hi-IN';
+  const lang: SpeechLocale = resolveSpeechLocale(options?.lang ?? 'hi-IN');
   const langPrefix = lang.split('-')[0].toLowerCase();
 
   try {

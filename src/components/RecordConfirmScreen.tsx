@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import {
   AlertTriangle,
+  BookOpen,
+  Camera,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -32,6 +34,7 @@ import type {
   GuardrailIssue,
   RationType,
   RosterChild,
+  SpeechLocale,
   SupportedLangCode,
 } from '../core/types';
 import { blobToDataUrl } from '../utils/storage';
@@ -50,14 +53,21 @@ interface RecordConfirmScreenProps {
   isOffline: boolean;
   onToggleOffline: (offline: boolean) => void;
   selectedLang: SupportedLangCode;
+  customVocabCount: number;
+  onOpenVocabulary: () => void;
   isSpeaking: boolean;
-  onToggleSpeak: (text: string) => void;
+  onToggleSpeak: (text: string, langOverride?: SpeechLocale) => void;
   onStopSpeaking: () => void;
   apiKeyConfigured: boolean | null;
   roster: RosterChild[];
   activeDraft: ChildVisitDraft | null;
   activeGuardrails: GuardrailIssue[];
-  clarificationPrompt: { reason: string; prompt_hindi: string } | null;
+  clarificationPrompt: {
+    reason: string;
+    prompt_hindi: string;
+    readbackText?: string;
+    readbackLangCode?: SpeechLocale;
+  } | null;
   extractionError: string | null;
   isExtracting: boolean;
   onProcessVoiceInput: (payload: {
@@ -65,7 +75,9 @@ interface RecordConfirmScreenProps {
     mimeType?: string;
     durationSec?: number;
     transcript?: string;
+    forceNewVisit?: boolean;
   }) => Promise<void>;
+  onProcessPhotoInput: (file: File) => Promise<void>;
   onQueueCurrentInput: (payload: {
     audioDataUrl?: string;
     mimeType?: string;
@@ -97,6 +109,8 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   isOffline,
   onToggleOffline,
   selectedLang,
+  customVocabCount,
+  onOpenVocabulary,
   isSpeaking,
   onToggleSpeak,
   onStopSpeaking,
@@ -108,6 +122,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   extractionError,
   isExtracting,
   onProcessVoiceInput,
+  onProcessPhotoInput,
   onQueueCurrentInput,
   onUpdateDraft,
   onConfirmDraft,
@@ -134,6 +149,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
   const recognizedTranscriptRef = useRef<string>('');
   const refAudioRef = useRef<HTMLAudioElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const startTimeRef = useRef<number>(0);
@@ -179,8 +195,18 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   const currentStep: 'ready' | 'listening' | 'confirm' =
     isRecording || isExtracting ? 'listening' : activeDraft ? 'confirm' : 'ready';
 
-  const handleSpeakReadback = (text: string) => {
-    onToggleSpeak(text);
+  const handleSpeakReadback = (text: string, langOverride?: SpeechLocale) => {
+    onToggleSpeak(text, langOverride);
+  };
+
+  const handlePhotoSelected = (ev: React.ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (!file) return;
+    if (isOffline) {
+      onToggleOffline(false);
+    }
+    void onProcessPhotoInput(file);
   };
 
   const handleToggleRefAudio = () => {
@@ -331,12 +357,20 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
     }
   };
 
-  const handleSubmitTranscript = async (e?: React.FormEvent, overrideText?: string) => {
+  const handleSubmitTranscript = async (
+    e?: React.FormEvent,
+    overrideText?: string,
+    opts?: { forceNewVisit?: boolean }
+  ) => {
     if (e) e.preventDefault();
     const text = (overrideText ?? transcriptInput).trim();
     if (!text) return;
 
-    const payload = { transcript: text, durationSec: Math.max(2, Math.round(text.split(' ').length * 0.6)) };
+    const payload = {
+      transcript: text,
+      durationSec: Math.max(2, Math.round(text.split(' ').length * 0.6)),
+      ...(opts?.forceNewVisit ? { forceNewVisit: true } : {}),
+    };
     if (isOffline) {
       onQueueCurrentInput(payload);
       setTranscriptInput('');
@@ -356,7 +390,9 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
       ...activeDraft,
       ...patch,
     };
-    next.readback_hindi = buildHindiReadback(next);
+    const rebuilt = buildHindiReadback(next);
+    next.readback_hindi = rebuilt;
+    next.readbackText = rebuilt;
     onUpdateDraft(next);
   };
 
@@ -445,7 +481,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                     ? 'Offline mode active · Clips queue locally until online'
                     : activeDraft
                       ? 'Correction mode · Speak only the field to change'
-                      : 'Hindi, Hinglish, Haryanvi, Bhojpuri, Marathi, Tamil, Odia'}
+                      : 'All 12 Indian languages · Auto-detect active'}
                 </p>
               </div>
               <button
@@ -587,6 +623,44 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
               </div>
             </div>
 
+            {/* 1-Tap Photo Scan + Village Words Toolbar */}
+            <div className="flex flex-wrap gap-2">
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={handlePhotoSelected}
+                data-testid="photo-scan-input"
+                className="sr-only"
+              />
+              <button
+                type="button"
+                data-testid="scan-photo-btn"
+                disabled={isExtracting}
+                onClick={() => photoInputRef.current?.click()}
+                className="flex-1 min-w-[148px] min-h-[42px] px-3 py-2 rounded-xl border border-black/[0.08] bg-white hover:bg-[#F5F5F7] hover:border-teal-600/35 text-xs font-semibold text-slate-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap active:scale-[0.98] transition-all disabled:opacity-45 cursor-pointer"
+              >
+                <Camera className="w-4 h-4 text-teal-700 shrink-0" aria-hidden="true" />
+                <span>Scan Photo / फोटो स्कैन</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="village-words-btn"
+                onClick={onOpenVocabulary}
+                className="flex-1 min-w-[148px] min-h-[42px] px-3 py-2 rounded-xl border border-black/[0.08] bg-white hover:bg-[#F5F5F7] hover:border-teal-600/35 text-xs font-semibold text-slate-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap active:scale-[0.98] transition-all cursor-pointer"
+              >
+                <BookOpen className="w-4 h-4 text-teal-700 shrink-0" aria-hidden="true" />
+                <span>Village Words</span>
+                {customVocabCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-teal-50 text-teal-800 text-[10px] font-mono">
+                    {customVocabCount}
+                  </span>
+                )}
+              </button>
+            </div>
+
             {micError && (
               <div
                 role="alert"
@@ -707,7 +781,11 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                           key={sample.id}
                           type="button"
                           disabled={disabled}
-                          onClick={() => void handleSubmitTranscript(undefined, sample.transcript)}
+                          onClick={() =>
+                            void handleSubmitTranscript(undefined, sample.transcript, {
+                              forceNewVisit: !sample.requiresActiveDraft,
+                            })
+                          }
                           className="min-h-[44px] text-left px-3 py-2 rounded-xl border border-black/[0.08] bg-white hover:bg-[#F5F5F7] hover:border-teal-600/30 active:scale-[0.98] transition-all disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                         >
                           <div className="text-xs font-semibold text-slate-800 truncate">
@@ -740,13 +818,18 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                     Clarification Needed · दोबारा बोलें
                   </p>
                   <p className="text-base font-semibold text-slate-900">
-                    {clarificationPrompt.prompt_hindi}
+                    {clarificationPrompt.readbackText ?? clarificationPrompt.prompt_hindi}
                   </p>
                   <p className="text-xs text-slate-600">{clarificationPrompt.reason}</p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => handleSpeakReadback(clarificationPrompt.prompt_hindi)}
+                  onClick={() =>
+                    handleSpeakReadback(
+                      clarificationPrompt.readbackText ?? clarificationPrompt.prompt_hindi,
+                      clarificationPrompt.readbackLangCode
+                    )
+                  }
                   aria-label={isSpeaking ? 'Stop clarification prompt' : 'Play clarification prompt in selected language'}
                   aria-pressed={isSpeaking}
                   className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border inline-flex items-center justify-center gap-1.5 text-xs font-medium shrink-0 cursor-pointer transition-colors ${
@@ -788,21 +871,39 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                   <h2 className="text-lg font-bold text-slate-900">
                     {activeDraft.child_name || 'New Child Visit Draft'}
                   </h2>
-                  <p className="text-xs text-slate-500 mt-0.5" data-testid="draft-source-badge">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-1" data-testid="draft-source-badge">
                     {activeDraft.entryMode === 'manual' ? (
                       <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-semibold">
                         Manual Entry
                       </span>
+                    ) : activeDraft.entryMode === 'photo' ? (
+                      <>
+                        <span>Draft Record · Confidence{' '}
+                          <span className="font-mono tabular-nums font-medium text-slate-700">
+                            {Math.round(activeDraft.confidence * 100)}%
+                          </span>{' '}
+                          · Photo Scanned
+                        </span>
+                      </>
                     ) : (
                       <>
-                        Draft Record · Confidence{' '}
-                        <span className="font-mono tabular-nums font-medium text-slate-700">
-                          {Math.round(activeDraft.confidence * 100)}%
+                        <span>Draft Record · Confidence{' '}
+                          <span className="font-mono tabular-nums font-medium text-slate-700">
+                            {Math.round(activeDraft.confidence * 100)}%
+                          </span>
+                          {activeDraft.transcript ? ' · Voice Extracted' : ' · Audio Extracted'}
                         </span>
-                        {activeDraft.transcript ? ' · Voice Extracted' : ' · Audio Extracted'}
                       </>
                     )}
-                  </p>
+                    {activeDraft.detectedLanguage && (
+                      <span
+                        data-testid="detected-language-badge"
+                        className="inline-flex items-center px-2 py-0.5 rounded-full bg-teal-50 border border-teal-200 text-teal-800 font-semibold text-[11px]"
+                      >
+                        Detected: {activeDraft.detectedLanguage}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <button
@@ -864,12 +965,14 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                   </div>
                 )}
 
-              {/* Hindi TTS Readback Box */}
+              {/* Localized Voice Readback Box */}
               <div className="p-4 rounded-xl bg-teal-50/70 border border-teal-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-1">
-                  <p className="text-xs font-medium text-teal-800">Hindi Readback · बोलकर जांच</p>
+                  <p className="text-xs font-medium text-teal-800">
+                    Voice Readback · बोलकर जांच
+                  </p>
                   <p className="text-sm sm:text-base font-semibold text-slate-900 leading-snug">
-                    {activeDraft.readback_hindi}
+                    {activeDraft.readbackText ?? activeDraft.readback_hindi}
                   </p>
                 </div>
                 <button
@@ -877,7 +980,12 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                   data-testid="listen-readback-btn"
                   data-speaking={isSpeaking ? 'true' : 'false'}
                   aria-pressed={isSpeaking}
-                  onClick={() => handleSpeakReadback(activeDraft.readback_hindi)}
+                  onClick={() =>
+                    handleSpeakReadback(
+                      activeDraft.readbackText ?? activeDraft.readback_hindi,
+                      activeDraft.readbackLangCode
+                    )
+                  }
                   aria-label={isSpeaking ? 'Stop audio readback' : 'Play audio readback'}
                   className={`min-h-[44px] px-4 py-2 rounded-xl text-white text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-all cursor-pointer ${
                     isSpeaking
@@ -1072,14 +1180,14 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                   <span className="block text-xs font-medium text-slate-600 mb-1.5">
                     Age Group (उम्र वर्ग)
                   </span>
-                  <div className="grid grid-cols-4 gap-1 p-1 bg-[#F5F5F7] rounded-xl">
+                  <div className="flex flex-wrap gap-1.5 p-1 bg-[#F5F5F7] rounded-xl">
                     {AGE_GROUPS.map((ag) => (
                       <button
                         key={ag.value}
                         type="button"
                         onClick={() => handleFieldChange({ age_group: ag.value })}
                         aria-pressed={activeDraft.age_group === ag.value}
-                        className={`min-h-[40px] px-2 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                        className={`flex-1 min-w-[68px] min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                           activeDraft.age_group === ag.value
                             ? 'bg-teal-700 text-white shadow-xs font-semibold'
                             : 'text-slate-600 hover:text-slate-900'
@@ -1096,14 +1204,14 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                   <span className="block text-xs font-medium text-slate-600 mb-1.5">
                     Ration Given (राशन)
                   </span>
-                  <div className="grid grid-cols-4 gap-1 p-1 bg-[#F5F5F7] rounded-xl">
+                  <div className="flex flex-wrap gap-1.5 p-1 bg-[#F5F5F7] rounded-xl">
                     {RATIONS.map((r) => (
                       <button
                         key={r.value}
                         type="button"
                         onClick={() => handleFieldChange({ ration_given: r.value })}
                         aria-pressed={activeDraft.ration_given === r.value}
-                        className={`min-h-[40px] px-2 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                        className={`flex-1 min-w-[68px] min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                           activeDraft.ration_given === r.value
                             ? 'bg-teal-700 text-white shadow-xs font-semibold'
                             : 'text-slate-600 hover:text-slate-900'

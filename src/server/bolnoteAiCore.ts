@@ -17,15 +17,21 @@ import {
   sanitizeAgeGroup,
   sanitizeRation,
 } from '../core/guardrails.js';
-import type {
-  AgeGroup,
-  AiToolResult,
-  ChildVisitDraft,
-  ExtractionSource,
-  RationType,
-  RosterChild,
-  SupportedLangCode,
-  VisitFieldName,
+import {
+  getLanguageOption,
+  isSupportedLanguageId,
+  resolveSpeechLocale,
+  type AgeGroup,
+  type AiToolResult,
+  type ChildVisitDraft,
+  type ExtractionSource,
+  type RationType,
+  type ReadbackMode,
+  type RosterChild,
+  type SpeechLocale,
+  type SupportedLangCode,
+  type SupportedLanguageId,
+  type VisitFieldName,
 } from '../core/types.js';
 
 export const BOLNOTE_FALLBACK_MODELS = [
@@ -72,18 +78,29 @@ export function getZeroKeyHttpResponse(): {
 }
 
 export const BOLNOTE_SYSTEM_INSTRUCTION = `You are the Voice-AI extraction engine for BolNote, an offline-first voice notebook for Indian Anganwadi workers and ASHAs logging child growth and ration visits for Poshan Tracker.
-INPUT: You will receive a short spoken audio clip (or transcript) in Hindi, Hinglish, or regional Indian accents (Haryanvi, Bhojpuri, Chhattisgarhi, Marathi, Tamil, Odia) mixed with English units like kilo, kg, cm, height, weight, ration, THR, or HCM. You may also receive the centre's existing child roster and the currently active draft record.
+INPUT: You will receive spoken audio (or transcript) in any of 12 Indian languages/dialects: English (en), Hindi/Hinglish (hi), Marathi (mr), Tamil (ta), Odia (or), Bengali (bn), Telugu (te), Gujarati (gu), Kannada (kn), Malayalam (ml), Punjabi (pa), or Bhojpuri/Haryanvi (bho) mixed with English units like kilo, kg, cm, height, weight, ration, THR, or HCM. You may also receive the centre's roster, custom village vocabulary, requested form output language, read-back mode, and the active draft record.
 YOUR JOB:
-1. Decide which tool to call:
+1. Auto-detect the worker's spoken language and set \`detected_language\` (English name like "Hindi", "Marathi", "Bhojpuri / Haryanvi", "Tamil", "Odia", "Bengali", "Telugu", "Gujarati", "Kannada", "Malayalam", "Punjabi", "English") and \`detected_language_code\` (one of: en, hi, mr, ta, or, bn, te, gu, kn, ml, pa, bho).
+2. Decide which tool to call:
 - Call \`log_child_visit\` when the worker records a new child visit.
 - Call \`patch_visit_field\` when the worker is correcting a single field on the active draft (e.g., 'Nahi, wajan 8.2 kilo hai').
 - Call \`ask_clarification\` ONLY if the audio is unintelligible noise or completely missing the child's name.
-2. EXTRACTION RULES:
+3. EXTRACTION & LANGUAGE RULES:
+- Format/transliterate extracted \`child_name\` and \`mother_name\` strictly into the requested \`FORM OUTPUT LANGUAGE\` (when it is 'en', use clean Latin Poshan Tracker spelling e.g. "Aarav", "Sunita Devi").
 - Normalize spoken Indian numbers and fractions into decimals: 'saadhe aath' -> 8.5, 'paune saat' -> 6.75, 'sawa nau' -> 9.25, 'bahattar' -> 72.
 - Map ration mentions strictly to one of: 'THR', 'HCM', 'NONE', or 'UNKNOWN'.
 - Never guess or invent missing numbers. If height or weight is not spoken, set it to null.
-- Preserve exact spoken numbers even if they sound unusually high or low (so the WHO guardrail can catch and warn the worker cleanly).
-- Provide a \`confidence\` score from 0.0 to 1.0 and \`readback_hindi\`: a short polite Hindi confirmation ending with 'Sahi hai?'.`;
+- Preserve exact spoken numbers even if they sound unusually high or low (so the WHO guardrail can catch and warn cleanly).
+- Provide a \`confidence\` score from 0.0 to 1.0.
+- For read-back: populate \`readback_text\` and \`readback_lang_code\` in the exact spoken language when READBACK MODE is 'match_spoken', or in the specified target readback language. Always also populate \`readback_hindi\` with a short polite confirmation.`;
+
+export const BOLNOTE_IMAGE_SYSTEM_INSTRUCTION = `You are the Photo Scan extraction engine for BolNote (Poshan Tracker assistant for Indian Anganwadi workers).
+INPUT: An image of either a baby/child weighing scale LCD screen OR a handwritten Anganwadi paper register row, plus optional centre roster and custom village vocabulary.
+YOUR JOB:
+- Carefully read child name, mother name (if shown), age group (0-6m, 6m-3y, 3y-6y, unknown), weight in kg, height/length in cm, and ration (THR, HCM, NONE, UNKNOWN) from the photo.
+- Format/transliterate names into the requested FORM OUTPUT LANGUAGE (clean Latin Poshan Tracker spelling when 'en').
+- Call \`log_child_visit\` with exact visible numbers preserved (never clamp extreme numbers) and a brief confirmation in \`readback_text\` and \`readback_hindi\`.
+- Only call \`ask_clarification\` if the photo is completely blurry, dark, or has no legible child/weight information.`;
 
 export const logChildVisitDeclaration: FunctionDeclaration = {
   name: 'log_child_visit',
@@ -94,12 +111,12 @@ export const logChildVisitDeclaration: FunctionDeclaration = {
     properties: {
       child_name: {
         type: Type.STRING,
-        description: "Child's first or full name as spoken.",
+        description: "Child's first or full name formatted in the requested form output language.",
       },
       mother_name: {
         type: Type.STRING,
         nullable: true,
-        description: "Mother's name if spoken; otherwise null.",
+        description: "Mother's name formatted in the requested form output language if present; otherwise null.",
       },
       age_group: {
         type: Type.STRING,
@@ -110,13 +127,13 @@ export const logChildVisitDeclaration: FunctionDeclaration = {
         type: Type.NUMBER,
         nullable: true,
         description:
-          'Weight in kilograms normalized to decimal. Preserve exact spoken value even if out of WHO bounds. Set null if not spoken.',
+          'Weight in kilograms normalized to decimal. Preserve exact value even if out of WHO bounds. Set null if missing.',
       },
       height_cm: {
         type: Type.NUMBER,
         nullable: true,
         description:
-          'Height or length in centimeters normalized to decimal. Preserve exact spoken value even if out of WHO bounds. Set null if not spoken.',
+          'Height or length in centimeters normalized to decimal. Preserve exact value even if out of WHO bounds. Set null if missing.',
       },
       ration_given: {
         type: Type.STRING,
@@ -130,7 +147,24 @@ export const logChildVisitDeclaration: FunctionDeclaration = {
       },
       readback_hindi: {
         type: Type.STRING,
-        description: "Short polite Hindi confirmation ending with 'Sahi hai?' or 'सही है?'.",
+        description: "Short polite confirmation ending with 'Sahi hai?' or equivalent question mark.",
+      },
+      detected_language: {
+        type: Type.STRING,
+        description: 'Auto-detected spoken language name (e.g., Hindi, Marathi, Tamil, Odia, Bhojpuri / Haryanvi).',
+      },
+      detected_language_code: {
+        type: Type.STRING,
+        enum: ['en', 'hi', 'mr', 'ta', 'or', 'bn', 'te', 'gu', 'kn', 'ml', 'pa', 'bho'],
+        description: 'Auto-detected spoken language ID among the 12 supported codes.',
+      },
+      readback_text: {
+        type: Type.STRING,
+        description: 'Short polite confirmation strictly in the requested read-back language.',
+      },
+      readback_lang_code: {
+        type: Type.STRING,
+        description: 'BCP-47 speech locale for readback_text (e.g., hi-IN, mr-IN, ta-IN, en-IN).',
       },
     },
     required: ['child_name', 'age_group', 'ration_given', 'confidence', 'readback_hindi'],
@@ -156,7 +190,24 @@ export const patchVisitFieldDeclaration: FunctionDeclaration = {
       },
       readback_hindi: {
         type: Type.STRING,
-        description: "Short polite Hindi confirmation of the change ending with 'Sahi hai?'.",
+        description: "Short polite confirmation of the change ending with 'Sahi hai?'.",
+      },
+      detected_language: {
+        type: Type.STRING,
+        description: 'Auto-detected spoken language name.',
+      },
+      detected_language_code: {
+        type: Type.STRING,
+        enum: ['en', 'hi', 'mr', 'ta', 'or', 'bn', 'te', 'gu', 'kn', 'ml', 'pa', 'bho'],
+        description: 'Auto-detected spoken language ID.',
+      },
+      readback_text: {
+        type: Type.STRING,
+        description: 'Short polite confirmation of the change in the requested read-back language.',
+      },
+      readback_lang_code: {
+        type: Type.STRING,
+        description: 'BCP-47 speech locale for readback_text.',
       },
     },
     required: ['field', 'new_value', 'readback_hindi'],
@@ -166,7 +217,7 @@ export const patchVisitFieldDeclaration: FunctionDeclaration = {
 export const askClarificationDeclaration: FunctionDeclaration = {
   name: 'ask_clarification',
   description:
-    'Request clarification ONLY when the audio is unintelligible noise or completely missing the child name (and not a valid patch on an active draft).',
+    'Request clarification ONLY when the audio/photo is unintelligible or completely missing required info (and not a valid patch on an active draft).',
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -176,7 +227,24 @@ export const askClarificationDeclaration: FunctionDeclaration = {
       },
       prompt_hindi: {
         type: Type.STRING,
-        description: 'Polite short Hindi prompt asking the worker to repeat clearly.',
+        description: 'Polite short prompt asking the worker to repeat clearly.',
+      },
+      detected_language: {
+        type: Type.STRING,
+        description: 'Auto-detected spoken language name.',
+      },
+      detected_language_code: {
+        type: Type.STRING,
+        enum: ['en', 'hi', 'mr', 'ta', 'or', 'bn', 'te', 'gu', 'kn', 'ml', 'pa', 'bho'],
+        description: 'Auto-detected spoken language ID.',
+      },
+      readback_text: {
+        type: Type.STRING,
+        description: 'Polite short clarification prompt in the requested read-back language.',
+      },
+      readback_lang_code: {
+        type: Type.STRING,
+        description: 'BCP-47 speech locale for readback_text.',
       },
     },
     required: ['reason', 'prompt_hindi'],
@@ -195,9 +263,163 @@ const PLACEHOLDER_API_KEYS = new Set([
   'YOUR_GEMINI_API_KEY',
 ]);
 
+const PLACEHOLDER_GROQ_KEYS = new Set([
+  'your_optional_free_groq_key_here',
+  'YOUR_GROQ_API_KEY',
+  'MY_GROQ_API_KEY',
+]);
+
 export function isGeminiKeyConfigured(): boolean {
   const key = (process.env.GEMINI_API_KEY ?? '').trim();
   return key.length > 0 && !PLACEHOLDER_API_KEYS.has(key);
+}
+
+export function isGroqKeyConfigured(): boolean {
+  const key = (process.env.GROQ_API_KEY ?? '').trim();
+  return key.length > 0 && !PLACEHOLDER_GROQ_KEYS.has(key);
+}
+
+const GROQ_WHISPER_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
+
+export interface GroqWhisperTranscription {
+  text: string;
+  detectedLanguageCode?: SupportedLanguageId;
+}
+
+function mapWhisperLanguageToSupportedId(rawLang: unknown): SupportedLanguageId | undefined {
+  if (typeof rawLang !== 'string') return undefined;
+  const norm = rawLang.trim().toLowerCase();
+  const map: Record<string, SupportedLanguageId> = {
+    english: 'en',
+    en: 'en',
+    hindi: 'hi',
+    hi: 'hi',
+    marathi: 'mr',
+    mr: 'mr',
+    tamil: 'ta',
+    ta: 'ta',
+    odia: 'or',
+    oriya: 'or',
+    or: 'or',
+    bengali: 'bn',
+    bangla: 'bn',
+    bn: 'bn',
+    telugu: 'te',
+    te: 'te',
+    gujarati: 'gu',
+    gu: 'gu',
+    kannada: 'kn',
+    kn: 'kn',
+    malayalam: 'ml',
+    ml: 'ml',
+    punjabi: 'pa',
+    panjabi: 'pa',
+    pa: 'pa',
+    bhojpuri: 'bho',
+    haryanvi: 'bho',
+    bho: 'bho',
+  };
+  return map[norm];
+}
+
+export async function transcribeAudioWithGroqWhisper(params: {
+  audioBase64: string;
+  mimeType?: string;
+  promptHint?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<GroqWhisperTranscription | null> {
+  if (!isGroqKeyConfigured()) return null;
+  const apiKey = (process.env.GROQ_API_KEY ?? '').trim();
+  const cleanBase64 = params.audioBase64.replace(/^data:[^;]+;base64,/, '').trim();
+  if (!cleanBase64) return null;
+
+  const mimeType = params.mimeType || 'audio/webm';
+  const ext = mimeType.includes('mp4')
+    ? 'mp4'
+    : mimeType.includes('ogg')
+      ? 'ogg'
+      : mimeType.includes('wav')
+        ? 'wav'
+        : mimeType.includes('mpeg') || mimeType.includes('mp3')
+          ? 'mp3'
+          : 'webm';
+
+  const bytes = Buffer.from(cleanBase64, 'base64');
+  const form = new FormData();
+  form.append('file', new Blob([bytes], { type: mimeType }), `voice.${ext}`);
+  form.append('model', 'whisper-large-v3-turbo');
+  form.append('response_format', 'verbose_json');
+  if (params.promptHint && params.promptHint.trim()) {
+    form.append('prompt', params.promptHint.trim().slice(0, 400));
+  }
+
+  const timeoutMs = params.timeoutMs ?? 3000;
+  const fetcher = params.fetchImpl ?? fetch;
+
+  try {
+    const res = await fetcher(GROQ_WHISPER_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (!res.ok) {
+      return null;
+    }
+
+    const data = (await res.json()) as { text?: unknown; language?: unknown };
+    const text = typeof data.text === 'string' ? data.text.trim() : '';
+    if (!text) return null;
+
+    return {
+      text,
+      detectedLanguageCode: mapWhisperLanguageToSupportedId(data.language),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function detectLanguageFromText(
+  text?: string,
+  fallbackId?: SupportedLanguageId | SupportedLangCode
+): SupportedLanguageId {
+  const sample = (text ?? '').trim();
+  if (sample) {
+    if (/[\u0B80-\u0BFF]/.test(sample)) return 'ta';
+    if (/[\u0B00-\u0B7F]/.test(sample)) return 'or';
+    if (/[\u0980-\u09FF]/.test(sample)) return 'bn';
+    if (/[\u0C00-\u0C7F]/.test(sample)) return 'te';
+    if (/[\u0A80-\u0AFF]/.test(sample)) return 'gu';
+    if (/[\u0C80-\u0CFF]/.test(sample)) return 'kn';
+    if (/[\u0D00-\u0D7F]/.test(sample)) return 'ml';
+    if (/[\u0A00-\u0A7F]/.test(sample)) return 'pa';
+    if (/[\u0900-\u097F]/.test(sample)) {
+      if (/(आहे|मुलगा|मुलगी|तांदूळ|आई|पाहिजे)/.test(sample)) return 'mr';
+      if (/(हमरा|रउआ|बाटे|लइका|बाबू|महतारी|तउल)/.test(sample)) return 'bho';
+      return 'hi';
+    }
+    const lower = sample.toLowerCase();
+    if (/\b(aahe|mulga|mulgi|aai|taandul)\b/.test(lower)) return 'mr';
+    if (/\b(bate|raua|laika|mahtari|chhora|chhori|ghana)\b/.test(lower)) return 'bho';
+    if (/\b(wajan|bacha|bachcha|maa|ki maa|saadhe|paune|sawa|nahi|nahin|diya|hai)\b/.test(lower)) {
+      return 'hi';
+    }
+    if (/\b(weight|height|mother|child|baby|years|months|kg|cm)\b/.test(lower)) {
+      return 'en';
+    }
+    if (/\b(kilo|ration)\b/.test(lower)) {
+      return 'hi';
+    }
+  }
+  if (fallbackId) {
+    return getLanguageOption(fallbackId).id;
+  }
+  return 'hi';
 }
 
 export interface ResilientGeminiOptions {
@@ -206,6 +428,7 @@ export interface ResilientGeminiOptions {
   requestTimeoutMs?: number;
   maxTransientRetriesPerModel?: number;
   generateContent?: (params: GenerateContentParameters) => Promise<GenerateContentResponse>;
+  groqTranscribe?: typeof transcribeAudioWithGroqWhisper;
 }
 
 interface ErrorDetails {
@@ -967,25 +1190,124 @@ function extractChildAndMotherNames(
   return { childName, motherName };
 }
 
+export function buildLocalizedReadback(params: {
+  child_name: string;
+  mother_name: string | null;
+  weight_kg: number | null;
+  height_cm: number | null;
+  ration_given: RationType;
+  targetLangId: SupportedLanguageId;
+}): string {
+  if (params.targetLangId === 'en') {
+    const parts = [
+      params.child_name,
+      params.mother_name ? `mother ${params.mother_name}` : null,
+      params.weight_kg != null ? `weight ${params.weight_kg} kg` : null,
+      params.height_cm != null ? `height ${params.height_cm} cm` : null,
+      params.ration_given !== 'UNKNOWN' ? `ration ${params.ration_given}` : null,
+    ].filter(Boolean);
+    return `${parts.join(', ')}. Is this right?`;
+  }
+  return buildHindiReadback(params);
+}
+
+function resolveMetadataForResult(params: {
+  rawArgs?: Record<string, unknown>;
+  transcript?: string;
+  language?: SupportedLangCode | SupportedLanguageId;
+  formOutputLanguage?: SupportedLanguageId;
+  readbackMode?: ReadbackMode;
+  detectedLanguageHint?: SupportedLanguageId;
+  sttSource?: 'groq_whisper' | 'gemini_audio' | 'transcript';
+  defaultReadbackHindi: string;
+}): {
+  detectedLanguage: string;
+  detectedLanguageCode: SupportedLanguageId;
+  readbackText: string;
+  readbackLangCode: SpeechLocale;
+  formOutputLanguage: SupportedLanguageId;
+  sttSource?: 'groq_whisper' | 'gemini_audio' | 'transcript';
+} {
+  const rawDetectedCode = params.rawArgs?.detected_language_code;
+  const detectedCode: SupportedLanguageId = isSupportedLanguageId(rawDetectedCode)
+    ? rawDetectedCode
+    : params.detectedLanguageHint ?? detectLanguageFromText(params.transcript, params.language);
+
+  const detectedOpt = getLanguageOption(detectedCode);
+  const rawDetectedName =
+    typeof params.rawArgs?.detected_language === 'string' &&
+    params.rawArgs.detected_language.trim()
+      ? params.rawArgs.detected_language.trim()
+      : detectedOpt.englishLabel;
+
+  const formOutputLanguage: SupportedLanguageId = isSupportedLanguageId(params.formOutputLanguage)
+    ? params.formOutputLanguage
+    : 'en';
+
+  const readbackMode: ReadbackMode = params.readbackMode ?? 'match_spoken';
+  const targetReadbackId: SupportedLanguageId =
+    readbackMode === 'match_spoken' ? detectedCode : getLanguageOption(readbackMode).id;
+
+  const rawReadbackLocale =
+    typeof params.rawArgs?.readback_lang_code === 'string' &&
+    params.rawArgs.readback_lang_code.trim()
+      ? params.rawArgs.readback_lang_code.trim()
+      : undefined;
+
+  const readbackLangCode: SpeechLocale = rawReadbackLocale
+    ? resolveSpeechLocale(rawReadbackLocale)
+    : resolveSpeechLocale(targetReadbackId);
+
+  const rawReadbackText =
+    typeof params.rawArgs?.readback_text === 'string' && params.rawArgs.readback_text.trim()
+      ? params.rawArgs.readback_text.trim()
+      : '';
+
+  return {
+    detectedLanguage: rawDetectedName,
+    detectedLanguageCode: detectedCode,
+    readbackText: rawReadbackText || params.defaultReadbackHindi,
+    readbackLangCode,
+    formOutputLanguage,
+    ...(params.sttSource ? { sttSource: params.sttSource } : {}),
+  };
+}
+
 export function parseHinglishVisitFallback(req: {
   transcript?: string;
   roster: RosterChild[];
   activeDraft?: ChildVisitDraft | null;
+  language?: SupportedLangCode | SupportedLanguageId;
+  formOutputLanguage?: SupportedLanguageId;
+  readbackMode?: ReadbackMode;
+  detectedLanguageHint?: SupportedLanguageId;
+  sttSource?: 'groq_whisper' | 'gemini_audio' | 'transcript';
 }): AiToolResult {
   const transcript = (req.transcript ?? '').trim();
   const extractionSource: ExtractionSource = 'local_fallback';
 
   if (!transcript) {
+    const promptHindi =
+      'नेटवर्क व्यस्त है। कृपया नोट को टाइप करें या ऑफ़लाइन कतार में सेव करके बाद में सिंक करें।';
+    const meta = resolveMetadataForResult({
+      transcript: '',
+      language: req.language,
+      formOutputLanguage: req.formOutputLanguage,
+      readbackMode: req.readbackMode,
+      detectedLanguageHint: req.detectedLanguageHint,
+      sttSource: req.sttSource,
+      defaultReadbackHindi: promptHindi,
+    });
     return {
       tool: 'ask_clarification',
       args: {
         reason:
           'Cloud AI models are currently busy and no text transcript was provided for offline fallback parsing.',
-        prompt_hindi:
-          'नेटवर्क व्यस्त है। कृपया नोट को टाइप करें या ऑफ़लाइन कतार में सेव करके बाद में सिंक करें।',
+        prompt_hindi: promptHindi,
       },
       guardrails: [],
       extractionSource,
+      ...meta,
     };
   }
 
@@ -994,6 +1316,13 @@ export function parseHinglishVisitFallback(req: {
   const rationGiven = extractRation(transcript);
   const ageGroupParsed = extractAgeGroup(transcript);
   const { childName, motherName } = extractChildAndMotherNames(transcript, req.roster);
+
+  const detectedCode =
+    req.detectedLanguageHint ?? detectLanguageFromText(transcript, req.language);
+  const targetReadbackId: SupportedLanguageId =
+    req.readbackMode && req.readbackMode !== 'match_spoken'
+      ? getLanguageOption(req.readbackMode).id
+      : detectedCode;
 
   const isCorrectionIntent =
     Boolean(req.activeDraft) &&
@@ -1043,13 +1372,26 @@ export function parseHinglishVisitFallback(req: {
     if (patchCandidates.length === 1) {
       const patch = patchCandidates[0];
       const readbackHindi = `${req.activeDraft.child_name} का ${patch.labelHi} अपडेट किया। सही है?`;
+      const defaultReadback =
+        targetReadbackId === 'en'
+          ? `Updated ${req.activeDraft.child_name}'s ${patch.field} to ${patch.value}. Is this right?`
+          : readbackHindi;
       const patchedDraft = applyFieldPatch(
         req.activeDraft,
         patch.field,
         patch.value,
-        readbackHindi
+        defaultReadback
       );
       const guardrails = evaluateWhoGuardrails(patchedDraft, req.roster);
+      const meta = resolveMetadataForResult({
+        transcript,
+        language: req.language,
+        formOutputLanguage: req.formOutputLanguage,
+        readbackMode: req.readbackMode,
+        detectedLanguageHint: detectedCode,
+        sttSource: req.sttSource,
+        defaultReadbackHindi: defaultReadback,
+      });
 
       return {
         tool: 'patch_visit_field',
@@ -1061,19 +1403,35 @@ export function parseHinglishVisitFallback(req: {
         patchedDraft,
         guardrails,
         extractionSource,
+        ...meta,
       };
     }
   }
 
   if (!childName) {
+    const promptHindi = 'बच्चे का नाम साफ़ नहीं मिला। कृपया बच्चे का नाम और वजन फिर से बोलें।';
+    const defaultPrompt =
+      targetReadbackId === 'en'
+        ? 'Child name was not clear. Please say the child name and weight again.'
+        : promptHindi;
+    const meta = resolveMetadataForResult({
+      transcript,
+      language: req.language,
+      formOutputLanguage: req.formOutputLanguage,
+      readbackMode: req.readbackMode,
+      detectedLanguageHint: detectedCode,
+      sttSource: req.sttSource,
+      defaultReadbackHindi: defaultPrompt,
+    });
     return {
       tool: 'ask_clarification',
       args: {
         reason: 'Could not identify child name in local fallback parser.',
-        prompt_hindi: 'बच्चे का नाम साफ़ नहीं मिला। कृपया बच्चे का नाम और वजन फिर से बोलें।',
+        prompt_hindi: promptHindi,
       },
       guardrails: [],
       extractionSource,
+      ...meta,
     };
   }
 
@@ -1100,6 +1458,14 @@ export function parseHinglishVisitFallback(req: {
     height_cm: heightCm,
     ration_given: rationGiven,
   });
+  const localizedReadback = buildLocalizedReadback({
+    child_name: childName,
+    mother_name: motherName,
+    weight_kg: weightKg,
+    height_cm: heightCm,
+    ration_given: rationGiven,
+    targetLangId: targetReadbackId,
+  });
 
   const guardrails = evaluateWhoGuardrails(
     {
@@ -1119,6 +1485,16 @@ export function parseHinglishVisitFallback(req: {
   ].filter(Boolean).length;
   const confidence = Math.min(0.85, Math.round((0.55 + filledSignals * 0.07) * 100) / 100);
 
+  const meta = resolveMetadataForResult({
+    transcript,
+    language: req.language,
+    formOutputLanguage: req.formOutputLanguage,
+    readbackMode: req.readbackMode,
+    detectedLanguageHint: detectedCode,
+    sttSource: req.sttSource,
+    defaultReadbackHindi: localizedReadback,
+  });
+
   return {
     tool: 'log_child_visit',
     args: {
@@ -1133,6 +1509,7 @@ export function parseHinglishVisitFallback(req: {
     },
     guardrails,
     extractionSource,
+    ...meta,
   };
 }
 
@@ -1141,6 +1518,11 @@ export async function runResilientBolNoteExtraction(
     audioBase64?: string;
     mimeType?: string;
     transcript?: string;
+    language?: SupportedLangCode | SupportedLanguageId;
+    formOutputLanguage?: SupportedLanguageId;
+    readbackMode?: ReadbackMode;
+    detectedLanguageHint?: SupportedLanguageId;
+    sttSource?: 'groq_whisper' | 'gemini_audio' | 'transcript';
     roster: RosterChild[];
     activeDraft?: ChildVisitDraft | null;
   },
@@ -1190,15 +1572,26 @@ export async function runResilientBolNoteExtraction(
 
   const functionCall = response.functionCalls?.[0];
   if (!functionCall || !functionCall.name) {
+    const promptHindi = 'आवाज़ साफ़ नहीं सुनाई दी। कृपया बच्चे का नाम और वजन फिर से बोलें।';
+    const meta = resolveMetadataForResult({
+      transcript: req.transcript,
+      language: req.language,
+      formOutputLanguage: req.formOutputLanguage,
+      readbackMode: req.readbackMode,
+      detectedLanguageHint: req.detectedLanguageHint,
+      sttSource: req.sttSource,
+      defaultReadbackHindi: promptHindi,
+    });
     return {
       tool: 'ask_clarification',
       args: {
         reason: 'Could not extract structured visit fields from the voice note.',
-        prompt_hindi: 'आवाज़ साफ़ नहीं सुनाई दी। कृपया बच्चे का नाम और वजन फिर से बोलें।',
+        prompt_hindi: promptHindi,
       },
       guardrails: [],
       extractionSource: 'gemini',
       modelUsed,
+      ...meta,
     };
   }
 
@@ -1239,6 +1632,17 @@ export async function runResilientBolNoteExtraction(
       req.roster
     );
 
+    const meta = resolveMetadataForResult({
+      rawArgs,
+      transcript: req.transcript,
+      language: req.language,
+      formOutputLanguage: req.formOutputLanguage,
+      readbackMode: req.readbackMode,
+      detectedLanguageHint: req.detectedLanguageHint,
+      sttSource: req.sttSource,
+      defaultReadbackHindi: readbackHindi,
+    });
+
     return {
       tool: 'log_child_visit',
       args: {
@@ -1254,6 +1658,7 @@ export async function runResilientBolNoteExtraction(
       guardrails,
       extractionSource: 'gemini',
       modelUsed,
+      ...meta,
     };
   }
 
@@ -1263,8 +1668,19 @@ export async function runResilientBolNoteExtraction(
     const readbackHindi =
       String(rawArgs.readback_hindi ?? '').trim() || 'बदलाव सेव किया गया। सही है?';
 
+    const meta = resolveMetadataForResult({
+      rawArgs,
+      transcript: req.transcript,
+      language: req.language,
+      formOutputLanguage: req.formOutputLanguage,
+      readbackMode: req.readbackMode,
+      detectedLanguageHint: req.detectedLanguageHint,
+      sttSource: req.sttSource,
+      defaultReadbackHindi: readbackHindi,
+    });
+
     const patchedDraft = req.activeDraft
-      ? applyFieldPatch(req.activeDraft, field, newValue, readbackHindi)
+      ? applyFieldPatch(req.activeDraft, field, newValue, meta.readbackText)
       : undefined;
 
     const guardrails = patchedDraft
@@ -1282,20 +1698,34 @@ export async function runResilientBolNoteExtraction(
       guardrails,
       extractionSource: 'gemini',
       modelUsed,
+      ...meta,
     };
   }
+
+  const promptHindi =
+    String(rawArgs.prompt_hindi ?? '').trim() ||
+    'कृपया बच्चे का नाम, वजन और राशन साफ़-साफ़ बोलें।';
+  const meta = resolveMetadataForResult({
+    rawArgs,
+    transcript: req.transcript,
+    language: req.language,
+    formOutputLanguage: req.formOutputLanguage,
+    readbackMode: req.readbackMode,
+    detectedLanguageHint: req.detectedLanguageHint,
+    sttSource: req.sttSource,
+    defaultReadbackHindi: promptHindi,
+  });
 
   return {
     tool: 'ask_clarification',
     args: {
       reason: String(rawArgs.reason ?? 'Missing child name or unclear audio.'),
-      prompt_hindi:
-        String(rawArgs.prompt_hindi ?? '').trim() ||
-        'कृपया बच्चे का नाम, वजन और राशन साफ़-साफ़ बोलें।',
+      prompt_hindi: promptHindi,
     },
     guardrails: [],
     extractionSource: 'gemini',
     modelUsed,
+    ...meta,
   };
 }
 
@@ -1303,9 +1733,44 @@ export interface ExtractVisitRequest {
   audioBase64?: string;
   mimeType?: string;
   transcript?: string;
-  language?: SupportedLangCode;
+  language?: SupportedLangCode | SupportedLanguageId;
+  formOutputLanguage?: SupportedLanguageId;
+  readbackMode?: ReadbackMode;
+  customVocabulary?: string[];
   roster: RosterChild[];
   activeDraft?: ChildVisitDraft | null;
+}
+
+export interface ExtractImageRequest {
+  imageBase64: string;
+  mimeType?: string;
+  formOutputLanguage?: SupportedLanguageId;
+  readbackMode?: ReadbackMode;
+  customVocabulary?: string[];
+  roster: RosterChild[];
+}
+
+function formatRosterSummary(roster: RosterChild[]): string {
+  return roster.length > 0
+    ? roster
+        .map(
+          (r) =>
+            `- ${r.child_name} (Mother: ${r.mother_name}, Age: ${r.age_group}${
+              r.last_weight_kg != null ? `, Last Wt: ${r.last_weight_kg}kg` : ''
+            })`
+        )
+        .join('\n')
+    : 'None provided';
+}
+
+function formatVocabularyBlock(customVocabulary?: string[]): string | null {
+  if (!Array.isArray(customVocabulary)) return null;
+  const cleaned = customVocabulary
+    .map((word) => String(word ?? '').trim())
+    .filter(Boolean)
+    .slice(0, 60);
+  if (cleaned.length === 0) return null;
+  return `CUSTOM VILLAGE VOCABULARY / LOCAL NAMES:\n${cleaned.join(', ')}`;
 }
 
 export async function extractChildVisitWithGemini(
@@ -1316,17 +1781,37 @@ export async function extractChildVisitWithGemini(
     throw new ZeroKeyStartupError();
   }
 
-  const rosterSummary =
-    req.roster.length > 0
-      ? req.roster
-          .map(
-            (r) =>
-              `- ${r.child_name} (Mother: ${r.mother_name}, Age: ${r.age_group}${
-                r.last_weight_kg != null ? `, Last Wt: ${r.last_weight_kg}kg` : ''
-              })`
-          )
-          .join('\n')
-      : 'None provided';
+  let resolvedTranscript = req.transcript?.trim() ?? '';
+  let detectedHint: SupportedLanguageId | undefined;
+  let sttSource: 'groq_whisper' | 'gemini_audio' | 'transcript' = resolvedTranscript
+    ? 'transcript'
+    : 'gemini_audio';
+
+  const vocabTerms = Array.isArray(req.customVocabulary)
+    ? req.customVocabulary.map((w) => String(w ?? '').trim()).filter(Boolean)
+    : [];
+
+  if (req.audioBase64 && req.audioBase64.trim().length > 0 && !resolvedTranscript) {
+    const groqRunner = options?.groqTranscribe ?? transcribeAudioWithGroqWhisper;
+    const groqResult = await groqRunner({
+      audioBase64: req.audioBase64,
+      mimeType: req.mimeType,
+      promptHint: vocabTerms.join(', '),
+      timeoutMs: 3000,
+    });
+    if (groqResult && groqResult.text.trim()) {
+      resolvedTranscript = groqResult.text.trim();
+      detectedHint = groqResult.detectedLanguageCode;
+      sttSource = 'groq_whisper';
+    }
+  }
+
+  const formOutputLang: SupportedLanguageId = isSupportedLanguageId(req.formOutputLanguage)
+    ? req.formOutputLanguage
+    : 'en';
+  const readbackMode: ReadbackMode = req.readbackMode ?? 'match_spoken';
+  const rosterSummary = formatRosterSummary(req.roster);
+  const vocabBlock = formatVocabularyBlock(vocabTerms);
 
   const activeDraftBlock = req.activeDraft
     ? `CURRENTLY ACTIVE DRAFT RECORD (use patch_visit_field if the worker is correcting one field on this draft):\n${JSON.stringify(
@@ -1343,22 +1828,32 @@ export async function extractChildVisitWithGemini(
       )}`
     : 'CURRENTLY ACTIVE DRAFT RECORD: None';
 
-  const languageLine = req.language
-    ? `PREFERRED WORKER LANGUAGE: ${req.language}`
-    : null;
+  const formLangOption = getLanguageOption(formOutputLang);
+  const readbackTargetLine =
+    readbackMode === 'match_spoken'
+      ? "READBACK MODE: match_spoken (set readback_text and readback_lang_code in the EXACT spoken language you detected)."
+      : `READBACK MODE: ${getLanguageOption(readbackMode).englishLabel} (${getLanguageOption(readbackMode).speechLocale})`;
 
-  const contextText = [
-    ...(languageLine ? [languageLine] : []),
+  const contextLines = [
+    req.language ? `HINTED WORKER LANGUAGE: ${req.language}` : null,
+    `FORM OUTPUT LANGUAGE: ${formLangOption.englishLabel} (${formLangOption.id})`,
+    readbackTargetLine,
+    vocabBlock,
     `CENTRE CHILD ROSTER:\n${rosterSummary}`,
     activeDraftBlock,
-    req.transcript?.trim()
-      ? `SPOKEN TRANSCRIPT FROM WORKER:\n"${req.transcript.trim()}"`
+    resolvedTranscript
+      ? `SPOKEN TRANSCRIPT FROM WORKER:\n"${resolvedTranscript}"`
       : 'SPOKEN INPUT: Listen carefully to the attached audio recording from the Anganwadi worker and call the appropriate tool.',
-  ].join('\n\n');
+  ].filter((line): line is string => Boolean(line));
 
-  const parts: Part[] = [{ text: contextText }];
+  const parts: Part[] = [{ text: contextLines.join('\n\n') }];
 
-  if (req.audioBase64 && req.audioBase64.trim().length > 0) {
+  // Only attach raw audio if Groq did not already produce a clean transcript
+  if (
+    req.audioBase64 &&
+    req.audioBase64.trim().length > 0 &&
+    sttSource !== 'groq_whisper'
+  ) {
     parts.push({
       inlineData: {
         mimeType: req.mimeType || 'audio/webm',
@@ -1368,11 +1863,71 @@ export async function extractChildVisitWithGemini(
   }
 
   return runResilientBolNoteExtraction(
-    req,
+    {
+      ...req,
+      transcript: resolvedTranscript || req.transcript,
+      formOutputLanguage: formLangOption.id,
+      readbackMode,
+      detectedLanguageHint: detectedHint,
+      sttSource,
+    },
     {
       parts,
       systemInstruction: BOLNOTE_SYSTEM_INSTRUCTION,
       tools: [{ functionDeclarations: BOLNOTE_TOOL_DECLARATIONS }],
+      isKeyConfigured: isGeminiKeyConfigured,
+    },
+    options
+  );
+}
+
+export async function extractChildVisitFromImageWithGemini(
+  req: ExtractImageRequest,
+  options?: ResilientGeminiOptions
+): Promise<AiToolResult> {
+  if (!isGeminiKeyConfigured()) {
+    throw new ZeroKeyStartupError();
+  }
+
+  const formOutputLang: SupportedLanguageId = isSupportedLanguageId(req.formOutputLanguage)
+    ? req.formOutputLanguage
+    : 'en';
+  const readbackMode: ReadbackMode = req.readbackMode ?? 'match_spoken';
+  const formLangOption = getLanguageOption(formOutputLang);
+  const vocabBlock = formatVocabularyBlock(req.customVocabulary);
+  const cleanImage = req.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
+
+  const promptLines = [
+    `FORM OUTPUT LANGUAGE: ${formLangOption.englishLabel} (${formLangOption.id})`,
+    readbackMode === 'match_spoken'
+      ? `READBACK MODE: match_spoken`
+      : `READBACK MODE: ${getLanguageOption(readbackMode).englishLabel} (${getLanguageOption(readbackMode).speechLocale})`,
+    vocabBlock,
+    `CENTRE CHILD ROSTER:\n${formatRosterSummary(req.roster)}`,
+    'TASK: Inspect the attached weighing scale LCD or handwritten register photo and call log_child_visit (or ask_clarification if unreadable).',
+  ].filter((line): line is string => Boolean(line));
+
+  const parts: Part[] = [
+    { text: promptLines.join('\n\n') },
+    {
+      inlineData: {
+        mimeType: req.mimeType || 'image/jpeg',
+        data: cleanImage,
+      },
+    },
+  ];
+
+  return runResilientBolNoteExtraction(
+    {
+      roster: req.roster,
+      formOutputLanguage: formLangOption.id,
+      readbackMode,
+      detectedLanguageHint: formLangOption.id,
+    },
+    {
+      parts,
+      systemInstruction: BOLNOTE_IMAGE_SYSTEM_INSTRUCTION,
+      tools: [{ functionDeclarations: [logChildVisitDeclaration, askClarificationDeclaration] }],
       isKeyConfigured: isGeminiKeyConfigured,
     },
     options

@@ -1,10 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
-import { LazyMotion, MotionConfig, domAnimation } from 'motion/react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, LazyMotion, MotionConfig, domAnimation, m } from 'motion/react';
 import {
   AlertTriangle,
+  BookOpen,
+  ChevronDown,
   ClipboardList,
   Clock,
+  Globe,
   Mic,
+  Plus,
+  X,
 } from 'lucide-react';
 import { AajKiListScreen } from './components/AajKiListScreen';
 import { PendingSyncScreen } from './components/PendingSyncScreen';
@@ -16,6 +21,8 @@ import {
 } from './core/guardrails';
 import { formatPoshanCsv } from './core/poshan';
 import {
+  getLanguageOption,
+  resolveSpeechLocale,
   SUPPORTED_LANGUAGES,
   type ActiveScreen,
   type AiToolResult,
@@ -23,18 +30,25 @@ import {
   type ChildVisitDraft,
   type GuardrailIssue,
   type QueuedVoiceNote,
+  type ReadbackMode,
   type RosterChild,
-  type SupportedLangCode,
+  type SpeechLocale,
+  type SupportedLanguageId,
 } from './core/types';
 import { formatFriendlySyncError } from './utils/errorMessages';
 import {
+  compressImageFileToDataUrl,
   extractBase64FromDataUrl,
-  loadLanguage,
+  loadCustomVocabulary,
+  loadFormOutputLanguage,
   loadOfflineQueue,
+  loadReadbackMode,
   loadRoster,
   loadVisits,
-  saveLanguage,
+  saveCustomVocabulary,
+  saveFormOutputLanguage,
   saveOfflineQueue,
+  saveReadbackMode,
   saveVisits,
 } from './utils/storage';
 import { speakReadback, stopSpeaking } from './utils/tts';
@@ -45,15 +59,22 @@ function createId(prefix: string): string {
 
 export default function App() {
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('record');
+  // Always default to Online AI mode on initial load unless the browser explicitly reports offline.
   const [isOffline, setIsOffline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? !navigator.onLine : false
+    typeof navigator !== 'undefined' && navigator.onLine === false
   );
-  const [selectedLang, setSelectedLang] = useState<SupportedLangCode>(() => loadLanguage());
-  const [isOdiaFontReady, setIsOdiaFontReady] = useState<boolean>(() =>
-    typeof document !== 'undefined' && 'fonts' in document
-      ? document.fonts.check('500 12px "Noto Sans Oriya"', 'ଓଡ଼ିଆ')
-      : true
+  const [spokenLangHint, setSpokenLangHint] = useState<'auto' | SupportedLanguageId>('auto');
+  const [formOutputLang, setFormOutputLang] = useState<SupportedLanguageId>(() =>
+    loadFormOutputLanguage()
   );
+  const [readbackMode, setReadbackMode] = useState<ReadbackMode>(() => loadReadbackMode());
+  const [customVocabulary, setCustomVocabulary] = useState<string[]>(() => loadCustomVocabulary());
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [vocabModalOpen, setVocabModalOpen] = useState(false);
+  const [newVocabInput, setNewVocabInput] = useState('');
+  const langMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const mobileLangTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const mobileLangSheetRef = useRef<HTMLDivElement | null>(null);
   const [apiKeyConfigured, setApiKeyConfigured] = useState<boolean | null>(null);
   const [visits, setVisits] = useState<ChildVisit[]>(() => loadVisits());
   const [queue, setQueue] = useState<QueuedVoiceNote[]>(() => loadOfflineQueue());
@@ -64,12 +85,17 @@ export default function App() {
   const [clarificationPrompt, setClarificationPrompt] = useState<{
     reason: string;
     prompt_hindi: string;
+    readbackText?: string;
+    readbackLangCode?: SpeechLocale;
   } | null>(null);
   const [extractionError, setExtractionError] = useState<string | null>(null);
   const [isExtracting, setIsExtracting] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [syncingIds, setSyncingIds] = useState<string[]>([]);
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
+
+  const selectedSpeechLocale: SpeechLocale =
+    spokenLangHint === 'auto' ? 'hi-IN' : resolveSpeechLocale(spokenLangHint);
 
   useEffect(() => {
     let active = true;
@@ -97,6 +123,18 @@ export default function App() {
   }, [queue]);
 
   useEffect(() => {
+    saveFormOutputLanguage(formOutputLang);
+  }, [formOutputLang]);
+
+  useEffect(() => {
+    saveReadbackMode(readbackMode);
+  }, [readbackMode]);
+
+  useEffect(() => {
+    saveCustomVocabulary(customVocabulary);
+  }, [customVocabulary]);
+
+  useEffect(() => {
     const onOffline = () => {
       setIsOffline(true);
       setExtractionError(null);
@@ -111,26 +149,19 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (isOdiaFontReady || typeof document === 'undefined' || !('fonts' in document)) return;
-    let active = true;
-    document.fonts
-      .load('500 12px "Noto Sans Oriya"', 'ଓଡ଼ିଆ')
-      .then(() => {
-        if (active && document.fonts.check('500 12px "Noto Sans Oriya"', 'ଓଡ଼ିଆ')) {
-          setIsOdiaFontReady(true);
-        }
-      })
-      .catch(() => {
-        // Keep clean (OR) ASCII fallback if font fails to load
-      });
-    return () => {
-      active = false;
+    if (!langMenuOpen) return;
+    const handleClickOutside = (ev: MouseEvent) => {
+      const target = ev.target as Node;
+      const inDesktopMenu = langMenuContainerRef.current?.contains(target) ?? false;
+      const inMobileTrigger = mobileLangTriggerRef.current?.contains(target) ?? false;
+      const inMobileSheet = mobileLangSheetRef.current?.contains(target) ?? false;
+      if (!inDesktopMenu && !inMobileTrigger && !inMobileSheet) {
+        setLangMenuOpen(false);
+      }
     };
-  }, [isOdiaFontReady]);
-
-  useEffect(() => {
-    saveLanguage(selectedLang);
-  }, [selectedLang]);
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [langMenuOpen]);
 
   const handleToggleOffline = useCallback((offline: boolean) => {
     setIsOffline(offline);
@@ -144,26 +175,36 @@ export default function App() {
     setIsSpeaking(false);
   }, []);
 
+  const resolveDefaultReadbackLocale = useCallback(
+    (explicitLocale?: SpeechLocale): SpeechLocale => {
+      if (readbackMode !== 'match_spoken') {
+        return resolveSpeechLocale(readbackMode);
+      }
+      return explicitLocale ?? selectedSpeechLocale;
+    },
+    [readbackMode, selectedSpeechLocale]
+  );
+
   const triggerAutoReadback = useCallback(
-    (text: string) => {
+    (text: string, explicitLocale?: SpeechLocale) => {
       speakReadback(text, {
-        lang: selectedLang,
+        lang: resolveDefaultReadbackLocale(explicitLocale),
         onStart: () => setIsSpeaking(true),
         onEnd: () => setIsSpeaking(false),
       });
     },
-    [selectedLang]
+    [resolveDefaultReadbackLocale]
   );
 
   const handleToggleSpeak = useCallback(
-    (text: string) => {
+    (text: string, explicitLocale?: SpeechLocale) => {
       if (isSpeaking) {
         stopSpeaking();
         setIsSpeaking(false);
         return;
       }
       const started = speakReadback(text, {
-        lang: selectedLang,
+        lang: resolveDefaultReadbackLocale(explicitLocale),
         onStart: () => setIsSpeaking(true),
         onEnd: () => setIsSpeaking(false),
       });
@@ -173,7 +214,7 @@ export default function App() {
         setIsSpeaking(false);
       }
     },
-    [isSpeaking, selectedLang]
+    [isSpeaking, resolveDefaultReadbackLocale]
   );
 
   useEffect(() => {
@@ -209,7 +250,10 @@ export default function App() {
             audioBase64,
             mimeType,
             transcript: payload.transcript,
-            language: selectedLang,
+            language: spokenLangHint === 'auto' ? undefined : spokenLangHint,
+            formOutputLanguage: formOutputLang,
+            readbackMode,
+            customVocabulary,
             roster,
             activeDraft: payload.draftContext ?? null,
           }),
@@ -234,15 +278,56 @@ export default function App() {
         window.clearTimeout(timeoutId);
       }
     },
-    [roster, selectedLang]
+    [customVocabulary, formOutputLang, readbackMode, roster, spokenLangHint]
+  );
+
+  const callExtractImageApi = useCallback(
+    async (file: File): Promise<AiToolResult> => {
+      const { base64, mimeType } = await compressImageFileToDataUrl(file);
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 9000);
+      try {
+        const res = await fetch('/api/extract-image', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            imageBase64: base64,
+            mimeType,
+            formOutputLanguage: formOutputLang,
+            readbackMode,
+            customVocabulary,
+            roster,
+          }),
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+          if (data?.status === 'key_not_set' || data?.code === 'GEMINI_API_KEY_NOT_SET') {
+            setApiKeyConfigured(false);
+          }
+          throw new Error(data?.message || data?.error || 'Photo extraction failed');
+        }
+        return data as AiToolResult;
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw new Error('Photo scan timed out after 9 seconds. Please try a clearer photo.');
+        }
+        throw err;
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    },
+    [customVocabulary, formOutputLang, readbackMode, roster]
   );
 
   const applyAiResultToWorkspace = useCallback(
     (
       result: AiToolResult,
-      meta?: { transcript?: string; sourceQueueId?: string }
+      meta?: { transcript?: string; sourceQueueId?: string; entryMode?: 'voice' | 'photo' }
     ) => {
       if (result.tool === 'log_child_visit') {
+        const readbackText = result.readbackText ?? result.args.readback_hindi;
         const draft: ChildVisitDraft = {
           id: createId('draft'),
           child_name: result.args.child_name,
@@ -253,42 +338,58 @@ export default function App() {
           ration_given: result.args.ration_given,
           confidence: result.args.confidence,
           readback_hindi: result.args.readback_hindi,
+          readbackText,
+          readbackLangCode: result.readbackLangCode,
+          detectedLanguage: result.detectedLanguage,
+          detectedLanguageCode: result.detectedLanguageCode,
           transcript: meta?.transcript,
           sourceQueueId: meta?.sourceQueueId,
-          entryMode: 'voice',
+          entryMode: meta?.entryMode ?? 'voice',
           recordedAt: new Date().toISOString(),
         };
         setActiveDraft(draft);
         setActiveGuardrails(result.guardrails);
         setClarificationPrompt(null);
-        triggerAutoReadback(draft.readback_hindi);
+        triggerAutoReadback(readbackText, result.readbackLangCode);
         return;
       }
 
       if (result.tool === 'patch_visit_field') {
+        const readbackText = result.readbackText ?? result.args.readback_hindi;
         setActiveDraft((prev) => {
-          const next =
+          const base =
             result.patchedDraft ??
             (prev
               ? applyFieldPatch(
                   prev,
                   result.args.field,
                   result.args.new_value,
-                  result.args.readback_hindi
+                  readbackText
                 )
               : null);
-          if (next) {
-            setActiveGuardrails(evaluateWhoGuardrails(next, roster));
-            triggerAutoReadback(next.readback_hindi);
-          }
+          if (!base) return null;
+          const next: ChildVisitDraft = {
+            ...base,
+            readbackText,
+            readbackLangCode: result.readbackLangCode ?? base.readbackLangCode,
+            detectedLanguage: result.detectedLanguage ?? base.detectedLanguage,
+            detectedLanguageCode: result.detectedLanguageCode ?? base.detectedLanguageCode,
+          };
+          setActiveGuardrails(evaluateWhoGuardrails(next, roster));
+          triggerAutoReadback(readbackText, next.readbackLangCode);
           return next;
         });
         setClarificationPrompt(null);
         return;
       }
 
-      setClarificationPrompt(result.args);
-      triggerAutoReadback(result.args.prompt_hindi);
+      const clarifyText = result.readbackText ?? result.args.prompt_hindi;
+      setClarificationPrompt({
+        ...result.args,
+        readbackText: clarifyText,
+        readbackLangCode: result.readbackLangCode,
+      });
+      triggerAutoReadback(clarifyText, result.readbackLangCode);
     },
     [roster, triggerAutoReadback]
   );
@@ -298,20 +399,42 @@ export default function App() {
     mimeType?: string;
     durationSec?: number;
     transcript?: string;
+    forceNewVisit?: boolean;
   }) => {
     setExtractionError(null);
     setClarificationPrompt(null);
+    if (payload.forceNewVisit) {
+      setActiveDraft(null);
+      setActiveGuardrails([]);
+    }
     setIsExtracting(true);
     try {
       const result = await callExtractApi({
         audioDataUrl: payload.audioDataUrl,
         mimeType: payload.mimeType,
         transcript: payload.transcript,
-        draftContext: activeDraft,
+        draftContext: payload.forceNewVisit ? null : activeDraft,
       });
-      applyAiResultToWorkspace(result, { transcript: payload.transcript });
+      applyAiResultToWorkspace(result, { transcript: payload.transcript, entryMode: 'voice' });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to reach BolNote extraction API.';
+      setExtractionError(formatFriendlySyncError(msg));
+    } finally {
+      setIsExtracting(false);
+    }
+  };
+
+  const handleProcessPhotoInput = async (file: File) => {
+    setExtractionError(null);
+    setClarificationPrompt(null);
+    setActiveDraft(null);
+    setActiveGuardrails([]);
+    setIsExtracting(true);
+    try {
+      const result = await callExtractImageApi(file);
+      applyAiResultToWorkspace(result, { entryMode: 'photo' });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to extract photo visit details.';
       setExtractionError(formatFriendlySyncError(msg));
     } finally {
       setIsExtracting(false);
@@ -439,14 +562,30 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const getLanguageButtonLabel = (code: SupportedLangCode, nativeLabel: string) =>
-    code === 'or-IN' && !isOdiaFontReady ? 'Odia (OR)' : nativeLabel;
+  const handleAddVocabWords = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const parts = newVocabInput
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setCustomVocabulary((prev) => {
+      const existing = new Set(prev.map((w) => w.toLowerCase()));
+      const additions = parts.filter((w) => !existing.has(w.toLowerCase()));
+      return [...prev, ...additions];
+    });
+    setNewVocabInput('');
+  };
+
+  const formLangLabel = getLanguageOption(formOutputLang).id.toUpperCase();
+  const spokenSummaryLabel =
+    spokenLangHint === 'auto' ? 'Auto' : getLanguageOption(spokenLangHint).id.toUpperCase();
 
   return (
     <MotionConfig reducedMotion="user">
       <LazyMotion features={domAnimation}>
         <div className="min-h-screen flex flex-col bg-[#FAFAFA] text-slate-900">
-          {/* Desktop Top Bar (Strict 3-zone Top Bar Contract) */}
+          {/* Desktop Top Bar */}
           <header className="hidden md:block sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-black/[0.06]">
             <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
               {/* Zone 1: Single-line Brand Wordmark */}
@@ -498,32 +637,130 @@ export default function App() {
                 </button>
               </nav>
 
-              {/* Zone 3: Language Switcher */}
-              <div className="flex items-center shrink-0">
-                <div
-                  className="inline-flex items-center p-0.5 bg-[#F5F5F7] border border-black/[0.06] rounded-xl"
-                  role="group"
-                  aria-label="Voice and readback language"
-                  data-testid="language-switcher"
+              {/* Zone 3: Compact 12-Language Settings Trigger */}
+              <div className="relative flex items-center gap-2 shrink-0" ref={langMenuContainerRef}>
+                <button
+                  type="button"
+                  data-testid="language-settings-trigger"
+                  aria-expanded={langMenuOpen}
+                  onClick={() => setLangMenuOpen((open) => !open)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#F5F5F7] hover:bg-slate-200/70 border border-black/[0.06] inline-flex items-center gap-2 text-xs font-semibold text-slate-800 whitespace-nowrap transition-colors cursor-pointer"
                 >
-                  {SUPPORTED_LANGUAGES.map((lang) => (
-                    <button
-                      key={lang.code}
-                      type="button"
-                      onClick={() => setSelectedLang(lang.code)}
-                      aria-pressed={selectedLang === lang.code}
-                      aria-label={`${lang.englishLabel} (${lang.nativeLabel})`}
-                      data-lang={lang.code}
-                      className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                        selectedLang === lang.code
-                          ? 'bg-white text-teal-800 shadow-xs font-semibold'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
+                  <Globe className="w-3.5 h-3.5 text-teal-700" aria-hidden="true" />
+                  <span>
+                    {spokenSummaryLabel} → {formLangLabel}
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-slate-500 transition-transform duration-150 ${
+                      langMenuOpen ? 'rotate-180' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                <AnimatePresence>
+                  {langMenuOpen && (
+                    <m.div
+                      data-testid="language-settings-popover"
+                      initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                      transition={{ type: 'spring', stiffness: 380, damping: 30 }}
+                      className="absolute right-0 top-full mt-2 w-80 bg-white border border-black/[0.08] rounded-2xl shadow-xl shadow-slate-900/10 p-4 space-y-3.5 z-50"
                     >
-                      {getLanguageButtonLabel(lang.code, lang.nativeLabel)}
-                    </button>
-                  ))}
-                </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                          12-Language Settings
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 text-[11px] font-semibold">
+                          Auto-Detect Active
+                        </span>
+                      </div>
+
+                      <label className="block space-y-1">
+                        <span className="block text-xs font-medium text-slate-600">
+                          Spoken Speech Input
+                        </span>
+                        <select
+                          aria-label="Spoken speech input language"
+                          data-testid="spoken-language-select"
+                          value={spokenLangHint}
+                          onChange={(e) =>
+                            setSpokenLangHint(e.target.value as 'auto' | SupportedLanguageId)
+                          }
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl bg-[#F5F5F7] border border-black/[0.08] text-xs font-medium text-slate-900 focus:bg-white focus:border-teal-600 focus:outline-none"
+                        >
+                          <option value="auto">Auto-Detect (12 Indian Languages)</option>
+                          {SUPPORTED_LANGUAGES.map((lang) => (
+                            <option key={lang.id} value={lang.id}>
+                              {lang.englishLabel} · {lang.nativeLabel}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="block text-xs font-medium text-slate-600">
+                          Form Fill Language (Poshan Output)
+                        </span>
+                        <select
+                          aria-label="Form fill output language"
+                          data-testid="form-output-language-select"
+                          value={formOutputLang}
+                          onChange={(e) =>
+                            setFormOutputLang(e.target.value as SupportedLanguageId)
+                          }
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl bg-[#F5F5F7] border border-black/[0.08] text-xs font-medium text-slate-900 focus:bg-white focus:border-teal-600 focus:outline-none"
+                        >
+                          {SUPPORTED_LANGUAGES.map((lang) => (
+                            <option key={lang.id} value={lang.id}>
+                              {lang.id === 'en'
+                                ? 'English (Poshan Tracker)'
+                                : `${lang.englishLabel} (${lang.id.toUpperCase()})`}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="block text-xs font-medium text-slate-600">
+                          Voice Read-Back
+                        </span>
+                        <select
+                          aria-label="Voice read-back language"
+                          data-testid="readback-mode-select"
+                          value={readbackMode}
+                          onChange={(e) => setReadbackMode(e.target.value as ReadbackMode)}
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl bg-[#F5F5F7] border border-black/[0.08] text-xs font-medium text-slate-900 focus:bg-white focus:border-teal-600 focus:outline-none"
+                        >
+                          <option value="match_spoken">Match Spoken Language (Auto)</option>
+                          {SUPPORTED_LANGUAGES.map((lang) => (
+                            <option key={lang.id} value={lang.id}>
+                              {lang.englishLabel} ({lang.speechLocale})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLangMenuOpen(false);
+                          setVocabModalOpen(true);
+                        }}
+                        className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-black/[0.08] bg-white hover:bg-[#F5F5F7] text-xs font-semibold text-slate-800 inline-flex items-center justify-between cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <BookOpen className="w-3.5 h-3.5 text-teal-700" aria-hidden="true" />
+                          Village Words Vocabulary
+                        </span>
+                        <span className="font-mono text-[11px] text-teal-700">
+                          {customVocabulary.length}
+                        </span>
+                      </button>
+                    </m.div>
+                  )}
+                </AnimatePresence>
               </div>
             </div>
           </header>
@@ -538,30 +775,19 @@ export default function App() {
               BolNote
             </button>
 
-            <div
-              className="inline-flex items-center p-0.5 bg-[#F5F5F7] border border-black/[0.06] rounded-lg overflow-x-auto min-w-0"
-              role="group"
-              aria-label="Voice and readback language"
-              data-testid="mobile-language-switcher"
+            <button
+              type="button"
+              ref={mobileLangTriggerRef}
+              data-testid="mobile-language-settings-trigger"
+              onClick={() => setLangMenuOpen((open) => !open)}
+              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#F5F5F7] border border-black/[0.06] inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-800 whitespace-nowrap cursor-pointer"
             >
-              {SUPPORTED_LANGUAGES.map((lang) => (
-                <button
-                  key={lang.code}
-                  type="button"
-                  onClick={() => setSelectedLang(lang.code)}
-                  aria-pressed={selectedLang === lang.code}
-                  aria-label={`${lang.englishLabel} (${lang.nativeLabel})`}
-                  data-lang={lang.code}
-                  className={`min-h-[30px] px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                    selectedLang === lang.code
-                      ? 'bg-white text-teal-800 shadow-xs font-semibold'
-                      : 'text-slate-600'
-                  }`}
-                >
-                  {getLanguageButtonLabel(lang.code, lang.nativeLabel)}
-                </button>
-              ))}
-            </div>
+              <Globe className="w-3.5 h-3.5 text-teal-700" aria-hidden="true" />
+              <span>
+                {spokenSummaryLabel} → {formLangLabel}
+              </span>
+              <ChevronDown className="w-3 h-3 text-slate-500" aria-hidden="true" />
+            </button>
 
             <button
               type="button"
@@ -571,6 +797,91 @@ export default function App() {
               Aaj: {visits.length}
             </button>
           </header>
+
+          {/* Mobile Language Settings Sheet */}
+          <AnimatePresence>
+            {langMenuOpen && (
+              <m.div
+                ref={mobileLangSheetRef}
+                data-testid="mobile-language-settings-sheet"
+                initial={{ opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ type: 'spring', stiffness: 380, damping: 30 }}
+                className="md:hidden fixed top-14 left-3 right-3 z-50 bg-white border border-black/[0.08] rounded-2xl shadow-xl p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-900">12-Language Settings</span>
+                  <button
+                    type="button"
+                    onClick={() => setLangMenuOpen(false)}
+                    className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                    aria-label="Close language settings"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <select
+                  aria-label="Spoken speech input language mobile"
+                  value={spokenLangHint}
+                  onChange={(e) =>
+                    setSpokenLangHint(e.target.value as 'auto' | SupportedLanguageId)
+                  }
+                  className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl bg-[#F5F5F7] border border-black/[0.08] text-xs font-medium text-slate-900"
+                >
+                  <option value="auto">Spoken: Auto-Detect (12 Languages)</option>
+                  {SUPPORTED_LANGUAGES.map((lang) => (
+                    <option key={lang.id} value={lang.id}>
+                      Spoken: {lang.englishLabel}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Form fill output language mobile"
+                  value={formOutputLang}
+                  onChange={(e) => setFormOutputLang(e.target.value as SupportedLanguageId)}
+                  className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl bg-[#F5F5F7] border border-black/[0.08] text-xs font-medium text-slate-900"
+                >
+                  {SUPPORTED_LANGUAGES.map((lang) => (
+                    <option key={lang.id} value={lang.id}>
+                      {lang.id === 'en'
+                        ? 'Form: English (Poshan Tracker)'
+                        : `Form: ${lang.englishLabel}`}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Voice read-back language mobile"
+                  value={readbackMode}
+                  onChange={(e) => setReadbackMode(e.target.value as ReadbackMode)}
+                  className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl bg-[#F5F5F7] border border-black/[0.08] text-xs font-medium text-slate-900"
+                >
+                  <option value="match_spoken">Read-back: Match Spoken Language</option>
+                  {SUPPORTED_LANGUAGES.map((lang) => (
+                    <option key={lang.id} value={lang.id}>
+                      Read-back: {lang.englishLabel}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLangMenuOpen(false);
+                    setVocabModalOpen(true);
+                  }}
+                  className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-black/[0.08] bg-white hover:bg-[#F5F5F7] text-xs font-semibold text-slate-800 inline-flex items-center justify-between cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <BookOpen className="w-3.5 h-3.5 text-teal-700" aria-hidden="true" />
+                    Village Words Vocabulary
+                  </span>
+                  <span className="font-mono text-[11px] text-teal-700">
+                    {customVocabulary.length}
+                  </span>
+                </button>
+              </m.div>
+            )}
+          </AnimatePresence>
 
       {/* Main Content Workspace */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-24 md:pb-12 space-y-5">
@@ -608,7 +919,9 @@ export default function App() {
           <RecordConfirmScreen
             isOffline={isOffline}
             onToggleOffline={handleToggleOffline}
-            selectedLang={selectedLang}
+            selectedLang={selectedSpeechLocale}
+            customVocabCount={customVocabulary.length}
+            onOpenVocabulary={() => setVocabModalOpen(true)}
             isSpeaking={isSpeaking}
             onToggleSpeak={handleToggleSpeak}
             onStopSpeaking={handleStopSpeaking}
@@ -620,6 +933,7 @@ export default function App() {
             extractionError={extractionError}
             isExtracting={isExtracting}
             onProcessVoiceInput={handleProcessVoiceInput}
+            onProcessPhotoInput={handleProcessPhotoInput}
             onQueueCurrentInput={handleQueueCurrentInput}
             onUpdateDraft={(updated) => {
               setActiveDraft(updated);
@@ -678,6 +992,100 @@ export default function App() {
           </button>
         </div>
       )}
+
+      {/* Village Words Custom Vocabulary Modal */}
+      <AnimatePresence>
+        {vocabModalOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="village-words-title"
+            data-testid="village-words-modal"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/35 backdrop-blur-xs"
+          >
+            <m.div
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 30 }}
+              className="w-full max-w-md bg-white border border-black/[0.08] squircle-card p-5 space-y-4 shadow-xl"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 id="village-words-title" className="text-base font-bold text-slate-900">
+                    Village Words (गाँव के नाम)
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Add local child names, hamlet names, or dialect food words for higher AI accuracy.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setVocabModalOpen(false)}
+                  aria-label="Close Village Words modal"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleAddVocabWords} className="flex gap-2">
+                <input
+                  type="text"
+                  value={newVocabInput}
+                  onChange={(e) => setNewVocabInput(e.target.value)}
+                  placeholder="e.g. Bhimpur, Shantibai, Dalia"
+                  aria-label="Add village words"
+                  className="flex-1 min-w-0 min-h-[40px] px-3 py-1.5 text-sm bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-slate-900 focus:bg-white focus:border-teal-600 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!newVocabInput.trim()}
+                  className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-45 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  Add
+                </button>
+              </form>
+
+              <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto">
+                {customVocabulary.length === 0 ? (
+                  <p className="text-xs text-slate-400">No village words saved yet.</p>
+                ) : (
+                  customVocabulary.map((word) => (
+                    <span
+                      key={word}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-teal-50 border border-teal-200 text-xs font-medium text-teal-900"
+                    >
+                      {word}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCustomVocabulary((prev) => prev.filter((item) => item !== word))
+                        }
+                        aria-label={`Remove ${word}`}
+                        className="text-teal-700 hover:text-red-700 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))
+                )}
+              </div>
+
+              <div className="flex justify-end pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setVocabModalOpen(false)}
+                  className="min-h-[38px] px-4 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            </m.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* Mobile Fixed Bottom Tab Bar (64px height; 56px + 64px = 120px <= 15% of 844px) */}
       <nav
