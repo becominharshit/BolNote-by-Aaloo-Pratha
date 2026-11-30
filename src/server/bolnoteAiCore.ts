@@ -31,7 +31,6 @@ import type {
 export const BOLNOTE_FALLBACK_MODELS = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
 ] as const;
 
 export type BolnoteModelId = (typeof BOLNOTE_FALLBACK_MODELS)[number];
@@ -268,11 +267,19 @@ export function isUnsupportedThinkingConfigError(err: unknown): boolean {
 
 export function isTransientGeminiError(err: unknown): boolean {
   if (isAuthGeminiError(err)) return false;
+  if (
+    err &&
+    typeof err === 'object' &&
+    'name' in err &&
+    (err.name === 'TimeoutError' || err.name === 'AbortError')
+  ) {
+    return true;
+  }
   const { status, message } = inspectError(err);
   if (status === 429 || status === 503 || status === 408 || status === 504) {
     return true;
   }
-  return /\b(429|503|504|408)\b|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|high demand|overloaded|temporarily unavailable|too many requests|rate limit|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|fetch failed|network|socket hang up|aborted/i.test(
+  return /\b(429|503|504|408)\b|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|TimeoutError|AbortError|high demand|overloaded|temporarily unavailable|too many requests|rate limit|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|fetch failed|network|socket hang up|aborted/i.test(
     message
   );
 }
@@ -304,9 +311,9 @@ export async function generateContentWithModelFallback(
   options: ResilientGeminiOptions = {}
 ): Promise<{ response: GenerateContentResponse; modelUsed: string }> {
   const models = options.models ?? BOLNOTE_FALLBACK_MODELS;
-  const retryDelayMs = options.retryDelayMs ?? 450;
-  const requestTimeoutMs = options.requestTimeoutMs ?? 12_000;
-  const maxTransientRetries = options.maxTransientRetriesPerModel ?? 1;
+  const retryDelayMs = options.retryDelayMs ?? 0;
+  const requestTimeoutMs = options.requestTimeoutMs ?? 3_500;
+  const maxTransientRetries = options.maxTransientRetriesPerModel ?? 0;
 
   const invoke =
     options.generateContent ??
@@ -324,10 +331,18 @@ export async function generateContentWithModelFallback(
 
     for (let attempt = 0; attempt <= maxTransientRetries; attempt++) {
       try {
-        const response = await withTimeout(
-          invoke({ ...currentParams, model }),
-          requestTimeoutMs
-        );
+        const abortSignal =
+          requestTimeoutMs > 0 && typeof AbortSignal?.timeout === 'function'
+            ? AbortSignal.timeout(requestTimeoutMs)
+            : undefined;
+        const callParams: GenerateContentParameters = {
+          ...currentParams,
+          model,
+          ...(abortSignal
+            ? { config: { ...currentParams.config, abortSignal } }
+            : {}),
+        };
+        const response = await withTimeout(invoke(callParams), requestTimeoutMs);
         return { response, modelUsed: model };
       } catch (err: unknown) {
         lastError = err;

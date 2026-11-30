@@ -164,27 +164,41 @@ export default function App() {
         mimeType = extracted.mimeType;
       }
 
-      const res = await fetch('/api/extract', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64,
-          mimeType,
-          transcript: payload.transcript,
-          language: selectedLang,
-          roster,
-          activeDraft: payload.draftContext ?? null,
-        }),
-      });
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 9000);
+      try {
+        const res = await fetch('/api/extract', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            audioBase64,
+            mimeType,
+            transcript: payload.transcript,
+            language: selectedLang,
+            roster,
+            activeDraft: payload.draftContext ?? null,
+          }),
+        });
 
-      const data = await res.json();
-      if (!res.ok) {
-        if (data?.status === 'key_not_set' || data?.code === 'GEMINI_API_KEY_NOT_SET') {
-          setApiKeyConfigured(false);
+        const data = await res.json();
+        if (!res.ok) {
+          if (data?.status === 'key_not_set' || data?.code === 'GEMINI_API_KEY_NOT_SET') {
+            setApiKeyConfigured(false);
+          }
+          throw new Error(data?.message || data?.error || 'Extraction request failed');
         }
-        throw new Error(data?.message || data?.error || 'Extraction request failed');
+        return data as AiToolResult;
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw new Error(
+            'Extraction timed out after 9 seconds. Tap "Save to Offline Queue Instead" to keep this note safely.'
+          );
+        }
+        throw err;
+      } finally {
+        window.clearTimeout(timeoutId);
       }
-      return data as AiToolResult;
     },
     [roster, selectedLang]
   );
@@ -495,7 +509,7 @@ export default function App() {
         </button>
 
         <div
-          className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-lg overflow-x-auto"
+          className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-lg overflow-x-auto min-w-0"
           role="group"
           aria-label="Voice and readback language"
           data-testid="mobile-language-switcher"

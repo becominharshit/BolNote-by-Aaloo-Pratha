@@ -12,9 +12,33 @@
   unicode-range: U+0900-097F, U+1CD0-1CFF, U+200C-200D, U+25CC;
 }
 
+@font-face {
+  font-family: "BolNote Tamil Fallback";
+  src:
+    local("Nirmala UI"),
+    local("Latha"),
+    local("Tamil Sangam MN"),
+    local("Noto Sans Tamil"),
+    local("Lohit Tamil");
+  font-display: swap;
+  unicode-range: U+0B80-0BFF;
+}
+
+@font-face {
+  font-family: "BolNote Odia Fallback";
+  src:
+    local("Nirmala UI"),
+    local("Kalinga"),
+    local("Oriya Sangam MN"),
+    local("Noto Sans Oriya"),
+    local("Lohit Odia");
+  font-display: swap;
+  unicode-range: U+0B00-0B7F;
+}
+
 @theme {
-  --font-display: "Plus Jakarta Sans", "Noto Sans Devanagari", "BolNote Devanagari Fallback", "Nirmala UI", "Kohinoor Devanagari", "Mangal", "Noto Sans Tamil", "Noto Sans Oriya", system-ui, sans-serif;
-  --font-sans: "DM Sans", "Noto Sans Devanagari", "BolNote Devanagari Fallback", "Nirmala UI", "Kohinoor Devanagari", "Mangal", "Noto Sans Tamil", "Noto Sans Oriya", system-ui, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Noto Sans Devanagari", "BolNote Devanagari Fallback", "Nirmala UI", "Kohinoor Devanagari", "Mangal", "Noto Sans Tamil", "BolNote Tamil Fallback", "Noto Sans Oriya", "BolNote Odia Fallback", system-ui, sans-serif;
+  --font-sans: "DM Sans", "Noto Sans Devanagari", "BolNote Devanagari Fallback", "Nirmala UI", "Kohinoor Devanagari", "Mangal", "Noto Sans Tamil", "BolNote Tamil Fallback", "Noto Sans Oriya", "BolNote Odia Fallback", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 

@@ -59,7 +59,7 @@ test('generateContentWithModelFallback retries same lite model without thinkingC
       },
     },
     {
-      models: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
+      models: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
       retryDelayMs: 0,
       generateContent: async (params) => {
         const hasThinkingConfig = params.config?.thinkingConfig !== undefined;
@@ -83,10 +83,51 @@ test('generateContentWithModelFallback retries same lite model without thinkingC
   assert.equal(response, mockResponse);
   assert.deepEqual(calls, [
     { model: 'gemini-4-hydrogen', hasThinkingConfig: true },
-    { model: 'gemini-4-hydrogen', hasThinkingConfig: true },
     { model: 'gemini-3.5-flash-lite', hasThinkingConfig: true },
     { model: 'gemini-3.5-flash-lite', hasThinkingConfig: false },
   ]);
+});
+
+test('runResilientBolNoteExtraction aborts hanging cloud calls and falls back locally without sleeping', async () => {
+  const attemptedModels: string[] = [];
+  let sawAbortSignal = false;
+  const startedAt = Date.now();
+
+  const result = await runResilientBolNoteExtraction(
+    {
+      transcript: 'Aarav, maa Sunita Devi, wajan 8.5 kilo, THR diya.',
+      roster: SEED_ROSTER,
+    },
+    {
+      parts: [{ text: 'test' }],
+      systemInstruction: 'test',
+      tools: [],
+      isKeyConfigured: () => true,
+    },
+    {
+      requestTimeoutMs: 50,
+      generateContent: (params) => {
+        attemptedModels.push(params.model);
+        if (params.config?.abortSignal) {
+          sawAbortSignal = true;
+        }
+        return new Promise(() => {
+          // Intentionally hang forever until timeout / abortSignal fires
+        });
+      },
+    }
+  );
+
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(sawAbortSignal, true);
+  assert.deepEqual(attemptedModels, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  assert.ok(elapsedMs < 1500, `Expected fast fallback, took ${elapsedMs}ms`);
+  assert.equal(result.extractionSource, 'local_fallback');
+  assert.equal(result.tool, 'log_child_visit');
+  if (result.tool === 'log_child_visit') {
+    assert.equal(result.args.child_name, 'Aarav');
+    assert.equal(result.args.weight_kg, 8.5);
+  }
 });
 
 test('runResilientBolNoteExtraction falls back locally on transient outages and parses visit + patch', async () => {

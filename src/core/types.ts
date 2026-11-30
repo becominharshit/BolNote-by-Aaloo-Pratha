@@ -39,10 +39,10 @@ export interface LanguageOption {
 }
 
 export const SUPPORTED_LANGUAGES: readonly LanguageOption[] = [
-  { code: 'hi-IN', nativeLabel: 'हिंदी', englishLabel: 'Hindi' },
-  { code: 'mr-IN', nativeLabel: 'मराठी', englishLabel: 'Marathi' },
-  { code: 'ta-IN', nativeLabel: 'தமிழ்', englishLabel: 'Tamil' },
-  { code: 'or-IN', nativeLabel: 'ଓଡ଼ିଆ', englishLabel: 'Odia' },
+  { code: 'hi-IN', nativeLabel: 'हिंदी (HI)', englishLabel: 'Hindi' },
+  { code: 'mr-IN', nativeLabel: 'मराठी (MR)', englishLabel: 'Marathi' },
+  { code: 'ta-IN', nativeLabel: 'தமிழ் (TA)', englishLabel: 'Tamil' },
+  { code: 'or-IN', nativeLabel: 'ଓଡ଼ିଆ (OR)', englishLabel: 'Odia' },
 ] as const;
 
 export interface ChildVisitDraft {
