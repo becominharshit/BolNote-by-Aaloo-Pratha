@@ -14,6 +14,7 @@ import {
   getZeroKeyHttpResponse,
   MEDIA_REQUEST_TIMEOUT_MS,
   MEDIA_TOTAL_BUDGET_MS,
+  parseHindiNumberExpression,
   parseHinglishVisitFallback,
   resolveFallbackModels,
   resolveRequestTimeoutMs,
@@ -23,7 +24,12 @@ import {
   ZeroKeyStartupError,
 } from './bolnoteAiCore.js';
 import { SEED_ROSTER } from '../core/seedData.js';
-import { resolveSpeechLocale, SUPPORTED_LANGUAGES } from '../core/types.js';
+import {
+  resolveSpeechLocale,
+  SUPPORTED_LANGUAGES,
+  type AiToolResult,
+  type ChildVisitDraft,
+} from '../core/types.js';
 
 test('getZeroKeyHttpResponse and runResilientBolNoteExtraction preserve zero-key contract', async () => {
   const httpRes = getZeroKeyHttpResponse();
@@ -585,4 +591,167 @@ test('classifyGeminiFailure separates auth, transient, invalid input and unknown
     'invalid_input'
   );
   assert.equal(classifyGeminiFailure(new TypeError("Cannot read properties of null (reading 'x')")), 'unknown');
+});
+
+// ---------------------------------------------------------------------------
+// D-4: local Hinglish fallback parser — the 14-case failure matrix
+// ---------------------------------------------------------------------------
+
+function fallback(transcript: string, activeDraft: ChildVisitDraft | null = null): AiToolResult {
+  return parseHinglishVisitFallback({ transcript, roster: SEED_ROSTER, activeDraft });
+}
+
+function loggedVisit(transcript: string) {
+  const result = fallback(transcript);
+  assert.equal(result.tool, 'log_child_visit', `"${transcript}" should log a visit`);
+  if (result.tool !== 'log_child_visit') throw new Error('unreachable');
+  return result.args;
+}
+
+const OPEN_DRAFT: ChildVisitDraft = {
+  id: 'draft-open',
+  child_name: 'Aarav',
+  mother_name: 'Sunita Devi',
+  age_group: '6m-3y',
+  weight_kg: 8.5,
+  height_cm: 72,
+  ration_given: 'THR',
+  confidence: 0.9,
+  readback_hindi: 'test',
+  sourceQueueId: 'queue-7',
+  entryMode: 'voice',
+  recordedAt: '2026-11-30T00:00:00.000Z',
+};
+
+test('D-4 #1: "wajan aath kilo do sau gram" combines kilos and grams -> 8.2', () => {
+  assert.equal(parseHindiNumberExpression('do sau'), 200);
+  assert.equal(loggedVisit('Aarav, wajan aath kilo do sau gram').weight_kg, 8.2);
+});
+
+test('D-4 #2: "chaudah kilo paanch sau gram" combines kilos and grams -> 14.5', () => {
+  assert.equal(loggedVisit('Rohan, chaudah kilo paanch sau gram').weight_kg, 14.5);
+  // Grams with no kilos are converted, never read as kilos
+  assert.equal(loggedVisit('Kabir wajan ek sau gram').weight_kg, 0.1);
+});
+
+test('D-4 regressions: mother names starting like particles, and leading "Haan" fillers', () => {
+  assert.equal(loggedVisit('Aarav, maa Isha Devi, wajan 8 kilo').mother_name, 'Isha Devi');
+  assert.equal(loggedVisit('Rohan, maa Jitendri, kad 90 cm').mother_name, 'Jitendri');
+  assert.equal(loggedVisit('Haan, Aarav, wajan 9 kilo').child_name, 'Aarav');
+  const full = loggedVisit(
+    'Aarav, maa Sunita Devi, dedh saal ka hai, wajan saadhe aath kilo, kad bahattar cm, THR ration diya.'
+  );
+  assert.deepEqual(
+    [full.child_name, full.mother_name, full.weight_kg, full.height_cm, full.ration_given, full.age_group],
+    ['Aarav', 'Sunita Devi', 8.5, 72, 'THR', '6m-3y']
+  );
+});
+
+test('D-4 #3: "Pihu, maa ka naam hai Meena Kumari" -> child Pihu, mother Meena Kumari', () => {
+  const args = loggedVisit('Pihu, maa ka naam hai Meena Kumari');
+  assert.equal(args.child_name, 'Pihu');
+  assert.equal(args.mother_name, 'Meena Kumari');
+});
+
+test('D-4 #4: "Mera naam Anita hai, bachche ka naam Rohan" -> child Rohan (worker name ignored)', () => {
+  const args = loggedVisit('Mera naam Anita hai, bachche ka naam Rohan');
+  assert.equal(args.child_name, 'Rohan');
+  assert.equal(args.mother_name, null);
+});
+
+test('D-4 #5: anusvara "मां सुनीता देवी" is recognised as the mother', () => {
+  const args = loggedVisit('आरव, मां सुनीता देवी, वजन 8 किलो');
+  assert.equal(args.child_name, 'आरव');
+  assert.equal(args.mother_name, 'सुनीता देवी');
+  assert.equal(args.weight_kg, 8);
+});
+
+test('D-4 #6: Devanagari stop words: "आरव का वजन 8 किलो" -> child आरव', () => {
+  const args = loggedVisit('आरव का वजन 8 किलो');
+  assert.equal(args.child_name, 'आरव');
+  assert.equal(args.weight_kg, 8);
+});
+
+test('D-4 #7: "2 saal 6 mahine" combines years and months -> 6m-3y', () => {
+  assert.equal(loggedVisit('Aarav, 2 saal 6 mahine, wajan 11 kilo').age_group, '6m-3y');
+  // Months-only and years-only keep their existing meaning
+  assert.equal(loggedVisit('Aarav, 5 mahine, wajan 6 kilo').age_group, '0-6m');
+  assert.equal(loggedVisit('Aarav, 4 saal, wajan 15 kilo').age_group, '3y-6y');
+});
+
+test('D-4 #8: "8 point 05" keeps the leading zero -> 8.05', () => {
+  assert.equal(parseHindiNumberExpression('8 point 05'), 8.05);
+  assert.equal(parseHindiNumberExpression('aath point paanch'), 8.5);
+  assert.equal(loggedVisit('Aarav, wajan 8 point 05 kilo').weight_kg, 8.05);
+});
+
+test('D-4 #9: compound "kad sau das" -> 110', () => {
+  assert.equal(parseHindiNumberExpression('sau das'), 110);
+  assert.equal(parseHindiNumberExpression('ek sau das'), 110);
+  assert.equal(loggedVisit('Aarav, kad sau das').height_cm, 110);
+  assert.equal(loggedVisit('Aarav, kad sau das cm, wajan 18 kilo').height_cm, 110);
+});
+
+test('D-4 #10: comma decimal "8,5 kilo" -> 8.5', () => {
+  assert.equal(parseHindiNumberExpression('8,5'), 8.5);
+  assert.equal(loggedVisit('Aarav 8,5 kilo').weight_kg, 8.5);
+});
+
+test('D-4 #11: negating one ration does not negate the other', () => {
+  assert.equal(loggedVisit('Aarav, HCM diya, THR nahi diya').ration_given, 'HCM');
+  assert.equal(loggedVisit('Aarav, THR nahi, HCM diya').ration_given, 'HCM');
+  // Real negations still mean NONE
+  assert.equal(loggedVisit('Aarav, wajan 8 kilo, ration nahi diya').ration_given, 'NONE');
+  assert.equal(loggedVisit('Aarav, THR nahi diya').ration_given, 'NONE');
+  assert.equal(loggedVisit('Aarav, wajan 8 kilo, THR diya').ration_given, 'THR');
+});
+
+test('D-4 #12: surname "Das" is kept in names, while "das kilo" stays a number', () => {
+  assert.equal(loggedVisit('Kavita Das, wajan 9 kilo').child_name, 'Kavita Das');
+  assert.equal(loggedVisit('Pihu, maa Kavita Das').mother_name, 'Kavita Das');
+  const numeric = loggedVisit('Aarav das kilo');
+  assert.equal(numeric.child_name, 'Aarav');
+  assert.equal(numeric.weight_kg, 10);
+});
+
+test('D-4 #13: "Sahi hai" with an open draft is a confirmation, not a new child named "Sahi"', () => {
+  for (const phrase of ['Sahi hai', 'haan ji, theek hai', 'सही है']) {
+    const result = fallback(phrase, OPEN_DRAFT);
+    assert.equal(result.tool, 'ask_clarification', `"${phrase}" must not create or patch a visit`);
+    if (result.tool === 'ask_clarification') {
+      assert.match(result.args.reason, /confirm/i);
+    }
+  }
+  // Without an open draft there is nothing to confirm, so it is not treated as a child name either
+  assert.notEqual(fallback('Sahi hai').tool, 'log_child_visit');
+});
+
+test('D-4 #14: "Aarav ka wajan 8.2 hai" patches only the weight on the open draft', () => {
+  const result = fallback('Aarav ka wajan 8.2 hai', OPEN_DRAFT);
+  assert.equal(result.tool, 'patch_visit_field');
+  if (result.tool !== 'patch_visit_field') return;
+  assert.equal(result.args.field, 'weight_kg');
+  assert.equal(result.args.new_value, '8.2');
+  const draft = result.patchedDraft;
+  assert.ok(draft);
+  assert.equal(draft.weight_kg, 8.2);
+  assert.equal(draft.mother_name, 'Sunita Devi');
+  assert.equal(draft.height_cm, 72);
+  assert.equal(draft.ration_given, 'THR');
+  assert.equal(draft.sourceQueueId, 'queue-7');
+  assert.equal(draft.id, 'draft-open');
+
+  // Several fields for the same child merge into the draft instead of replacing it
+  const multi = fallback('Aarav ka wajan 8.4 kilo, kad 74 cm', OPEN_DRAFT);
+  assert.equal(multi.tool, 'patch_visit_field');
+  if (multi.tool === 'patch_visit_field') {
+    assert.equal(multi.patchedDraft?.weight_kg, 8.4);
+    assert.equal(multi.patchedDraft?.height_cm, 74);
+    assert.equal(multi.patchedDraft?.mother_name, 'Sunita Devi');
+    assert.equal(multi.patchedDraft?.sourceQueueId, 'queue-7');
+  }
+
+  // A different mother means a different child with the same name: new visit, not a merge
+  const otherAarav = fallback('Aarav, maa Kavita Yadav, wajan 13 kilo', OPEN_DRAFT);
+  assert.equal(otherAarav.tool, 'log_child_visit');
 });

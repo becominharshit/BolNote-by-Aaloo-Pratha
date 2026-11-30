@@ -961,13 +961,73 @@ const STOP_WORDS_FOR_NAME = new Set([
   'aath',
   'nau',
   'das',
+  'naam',
+  'name',
+  'mera',
+  'meri',
+  'my',
+  // Confirmation fillers are never names ("Haan, Aarav ...")
+  'haan',
+  'sahi',
+  'theek',
+  'thik',
+  'okay',
+  'ok',
+  'hmm',
   'माँ',
+  'मां',
   'माता',
   'वजन',
   'कद',
   'राशन',
   'उम्र',
+  // Devanagari particles / units that must never end up inside a name (D-4 #6)
+  'का',
+  'की',
+  'के',
+  'है',
+  'हैं',
+  'ने',
+  'को',
+  'और',
+  'था',
+  'थी',
+  'दिया',
+  'मिला',
+  'नहीं',
+  'नाम',
+  'किलो',
+  'सेमी',
+  'साल',
+  'महीने',
+  'बच्चा',
+  'बच्ची',
+  'बेटा',
+  'बेटी',
 ]);
+
+/**
+ * "das" (ten) is also a common surname ("Kavita Das"). It only ends a name when a quantity
+ * follows it ("Aarav das kilo"); at the end of a name segment it is kept (D-4 #12).
+ */
+const SOFT_NUMBER_STOP_WORDS = new Set(['das', 'dus']);
+
+const QUANTITY_FOLLOWER_RE =
+  /^(?:kg|kgs|kilo|kilogram|kilograms|cm|cms|semi|centimeter|centimeters|saal|sal|varsh|year|years|mahine|mahina|maah|month|months|gram|grams|gm|gms|point|dot|dashamlav|sau|so|किलो|किग्रा|सेमी|साल|वर्ष|महीने|माह|ग्राम|सौ)$/i;
+
+function isQuantityFollower(token: string | undefined): boolean {
+  if (!token) return false;
+  const cleaned = token.replace(/^['"()\-]+|['"()\-,.]+$/g, '').toLowerCase();
+  if (!cleaned) return false;
+  if (/^\d/.test(cleaned)) return true;
+  return QUANTITY_FOLLOWER_RE.test(cleaned) || Object.prototype.hasOwnProperty.call(HINDI_NUMBER_WORDS, cleaned);
+}
+
+function endsName(token: string, nextToken: string | undefined): boolean {
+  const lower = token.toLowerCase();
+  if (SOFT_NUMBER_STOP_WORDS.has(lower)) return isQuantityFollower(nextToken);
+  return STOP_WORDS_FOR_NAME.has(lower);
+}
 
 const MOTHER_HONORIFIC_RE =
   /\b(devi|kumari|bai|ben|bibi|sharma|verma|yadav|singh|kaur|begum|khatoon|patel|gupta|mishra|tiwari|pandey|chaudhary|bano|rani|lata)\b/i;
@@ -987,16 +1047,19 @@ function toTitleCaseName(raw: string): string {
     .join(' ');
 }
 
+/** Clause separators for name segments; includes the Devanagari danda. */
+const NAME_SEGMENT_SPLIT_RE = /[,.;:|/\n।]/;
+
 function takeCleanNameTokens(segment: string, maxWords = 3): string | null {
-  const beforePunct = segment.split(/[,.;:|/\n]/)[0] ?? '';
+  const beforePunct = segment.split(NAME_SEGMENT_SPLIT_RE)[0] ?? '';
   const rawTokens = beforePunct.trim().split(/\s+/).filter(Boolean);
   const kept: string[] = [];
 
-  for (const token of rawTokens) {
-    const cleaned = token.replace(/^['"()\-]+|['"()\-]+$/g, '');
+  for (let i = 0; i < rawTokens.length; i++) {
+    const cleaned = rawTokens[i].replace(/^['"()\-]+|['"()\-]+$/g, '');
     if (!cleaned) continue;
     if (/^\d/.test(cleaned)) break;
-    if (STOP_WORDS_FOR_NAME.has(cleaned.toLowerCase())) break;
+    if (endsName(cleaned, rawTokens[i + 1])) break;
     kept.push(cleaned);
     if (kept.length >= maxWords) break;
   }
@@ -1005,7 +1068,7 @@ function takeCleanNameTokens(segment: string, maxWords = 3): string | null {
 }
 
 function takeTrailingNameTokens(segment: string, maxWords = 3): string | null {
-  const parts = segment.split(/[,.;:|/\n]/);
+  const parts = segment.split(NAME_SEGMENT_SPLIT_RE);
   const tail = parts[parts.length - 1] ?? '';
   const rawTokens = tail.trim().split(/\s+/).filter(Boolean);
   const kept: string[] = [];
@@ -1014,7 +1077,7 @@ function takeTrailingNameTokens(segment: string, maxWords = 3): string | null {
     const cleaned = rawTokens[i].replace(/^['"()\-]+|['"()\-]+$/g, '');
     if (!cleaned) continue;
     if (/^\d/.test(cleaned)) break;
-    if (STOP_WORDS_FOR_NAME.has(cleaned.toLowerCase())) break;
+    if (endsName(cleaned, rawTokens[i + 1])) break;
     kept.unshift(cleaned);
     if (kept.length >= maxWords) break;
   }
@@ -1022,8 +1085,17 @@ function takeTrailingNameTokens(segment: string, maxWords = 3): string | null {
   return kept.length > 0 ? toTitleCaseName(kept.join(' ')) : null;
 }
 
+/** "8,5" -> "8.5" (comma decimal, D-4 #10); thousands-style "1,000" is left alone. */
+function normalizeCommaDecimals(text: string): string {
+  return text.replace(/(\d),(\d{1,2})(?!\d)/g, '$1.$2');
+}
+
+function normalizeNumericText(text: string): string {
+  return normalizeCommaDecimals(normalizeDevanagariDigits(text));
+}
+
 export function parseHindiNumberExpression(rawPhrase: string): number | null {
-  const normalized = normalizeDevanagariDigits(rawPhrase)
+  const normalized = normalizeNumericText(rawPhrase)
     .toLowerCase()
     .replace(/[-_]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -1031,12 +1103,24 @@ export function parseHindiNumberExpression(rawPhrase: string): number | null {
 
   if (!normalized) return null;
 
+  // Compound hundreds (D-4 #1, #2, #9): "sau das" = 110, "ek sau das" = 110, "do sau" = 200.
   const hundredMatch = normalized.match(
-    /^(?:ek|one|1)\s+(?:sau|so|सौ)\s+([a-z\u0900-\u097f0-9.]+)$/
+    /^(?:([a-z\u0900-\u097f0-9]+)\s+)?(?:sau|so|सौ)(?:\s+([a-z\u0900-\u097f0-9.]+))?$/
   );
-  if (hundredMatch) {
-    const rem = parseHindiNumberExpression(hundredMatch[1]);
-    if (rem !== null) return Math.round((100 + rem) * 100) / 100;
+  if (hundredMatch && (hundredMatch[1] !== undefined || hundredMatch[2] !== undefined)) {
+    const multiplier = hundredMatch[1] !== undefined ? parseHindiNumberExpression(hundredMatch[1]) : 1;
+    const rem = hundredMatch[2] !== undefined ? parseHindiNumberExpression(hundredMatch[2]) : 0;
+    if (
+      multiplier !== null &&
+      rem !== null &&
+      Number.isInteger(multiplier) &&
+      multiplier >= 1 &&
+      multiplier <= 99 &&
+      rem >= 0 &&
+      rem < 100
+    ) {
+      return Math.round((multiplier * 100 + rem) * 100) / 100;
+    }
   }
 
   const pointMatch = normalized.match(
@@ -1044,9 +1128,16 @@ export function parseHindiNumberExpression(rawPhrase: string): number | null {
   );
   if (pointMatch) {
     const whole = parseHindiNumberExpression(pointMatch[1]);
-    const frac = parseHindiNumberExpression(pointMatch[2]);
-    if (whole !== null && frac !== null && Number.isInteger(whole) && Number.isInteger(frac)) {
-      const combined = Number(`${whole}.${frac}`);
+    // Digits after "point" are kept verbatim so a leading zero survives: "8 point 05" = 8.05 (D-4 #8).
+    const fracToken = pointMatch[2];
+    const fracValue = /^\d+$/.test(fracToken) ? null : parseHindiNumberExpression(fracToken);
+    const fracDigits = /^\d+$/.test(fracToken)
+      ? fracToken
+      : fracValue !== null && Number.isInteger(fracValue)
+        ? String(fracValue)
+        : null;
+    if (whole !== null && fracDigits !== null && Number.isInteger(whole)) {
+      const combined = Number(`${whole}.${fracDigits}`);
       if (Number.isFinite(combined)) return Math.round(combined * 100) / 100;
     }
   }
@@ -1087,11 +1178,50 @@ export function parseHindiNumberExpression(rawPhrase: string): number | null {
   return null;
 }
 
+/** Spoken number words usable as a hundreds multiplier or remainder ("sau"/"so" excluded). */
+const SPOKEN_NUMBER_WORD_ALT = Object.keys(HINDI_NUMBER_WORDS)
+  .filter((word) => word !== 'sau' && word !== 'so' && word !== 'सौ')
+  .sort((a, b) => b.length - a.length)
+  .join('|');
+
+/** One spoken number unit (digits or a number word) that is a whole word. */
+const NUMBER_UNIT_PATTERN = `(?:\\d+|${SPOKEN_NUMBER_WORD_ALT})(?![a-z\\u0900-\\u097f])`;
+
+/** "do sau", "ek sau das", "sau das" (D-4 #1, #2, #9). */
+const COMPOUND_HUNDRED_PATTERN = `(?<![a-z\\u0900-\\u097f])(?:${NUMBER_UNIT_PATTERN}\\s+(?:sau|so|सौ)(?:\\s+${NUMBER_UNIT_PATTERN})?|(?:sau|सौ)\\s+${NUMBER_UNIT_PATTERN})`;
+
 const NUMBER_EXPR_PATTERN =
-  '(?:(?:ek|one|1)\\s+(?:sau|so|सौ)\\s+[a-z\\u0900-\\u097f0-9]+|(?:saadhe|sadhe|saade|sade|साढ़े|sawa|sava|सवा|paune|pone|पौने)\\s+[a-z\\u0900-\\u097f0-9.]+|[a-z\\u0900-\\u097f0-9]+\\s+(?:point|dashamlav|dot)\\s+[a-z\\u0900-\\u097f0-9]+|dedh|derh|डेढ़|dhai|adhaai|ढाई|aadha|adha|आधा|\\d+(?:\\.\\d+)?|[a-z\\u0900-\\u097f]+)';
+  `(?:${COMPOUND_HUNDRED_PATTERN}|(?:saadhe|sadhe|saade|sade|साढ़े|sawa|sava|सवा|paune|pone|पौने)\\s+[a-z\\u0900-\\u097f0-9.]+|[a-z\\u0900-\\u097f0-9]+\\s+(?:point|dashamlav|dot)\\s+[a-z\\u0900-\\u097f0-9]+|dedh|derh|डेढ़|dhai|adhaai|ढाई|aadha|adha|आधा|\\d+(?:\\.\\d+)?|[a-z\\u0900-\\u097f]+)`;
+
+const KG_UNIT_PATTERN = '(?:kg|kgs|kilo|kilogram|kilograms|किलो|किग्रा)';
+const GRAM_UNIT_PATTERN = '(?:grams|gram|gms|gm|g|ग्राम)';
 
 function extractWeightKg(text: string): number | null {
-  const norm = normalizeDevanagariDigits(text);
+  const norm = normalizeNumericText(text);
+
+  // "aath kilo do sau gram" = 8.2 kg (D-4 #1, #2): kilos plus grams, checked before the plain cues.
+  const kgGramRe = new RegExp(
+    `(${NUMBER_EXPR_PATTERN})\\s*${KG_UNIT_PATTERN}\\s*(?:aur|and|\\+|,)?\\s*(${NUMBER_EXPR_PATTERN})\\s*${GRAM_UNIT_PATTERN}(?:\\b|$)`,
+    'i'
+  );
+  const kgGramMatch = norm.match(kgGramRe);
+  if (kgGramMatch?.[1] && kgGramMatch[2]) {
+    const kilos = parseHindiNumberExpression(kgGramMatch[1]);
+    const grams = parseHindiNumberExpression(kgGramMatch[2]);
+    if (kilos !== null && grams !== null && grams >= 0 && grams < 1000) {
+      return Math.round((kilos + grams / 1000) * 100) / 100;
+    }
+  }
+
+  // Grams with no kilo unit at all ("ek sau gram") are converted, never read as kilos.
+  if (!new RegExp(KG_UNIT_PATTERN, 'i').test(norm)) {
+    const gramsOnlyRe = new RegExp(`(${NUMBER_EXPR_PATTERN})\\s*${GRAM_UNIT_PATTERN}(?:\\b|$)`, 'i');
+    const gramsOnlyMatch = norm.match(gramsOnlyRe);
+    if (gramsOnlyMatch?.[1]) {
+      const grams = parseHindiNumberExpression(gramsOnlyMatch[1]);
+      if (grams !== null) return Math.round((grams / 1000) * 100) / 100;
+    }
+  }
 
   const cueFirstRe = new RegExp(
     `(?:\\bwajan\\b|\\bvajan\\b|\\bweight\\b|\\bwt\\b|वजन|भार)\\s*(?:is|hai|he|h|:|-|approx|lagbhag|करीब)?\\s*(${NUMBER_EXPR_PATTERN})(?:\\s*(?:kg|kgs|kilo|kilogram|kilograms|किलो|किग्रा))?`,
@@ -1117,7 +1247,7 @@ function extractWeightKg(text: string): number | null {
 }
 
 function extractHeightCm(text: string): number | null {
-  const norm = normalizeDevanagariDigits(text);
+  const norm = normalizeNumericText(text);
 
   const cueFirstRe = new RegExp(
     `(?:\\bkad\\b|\\bqad\\b|\\bheight\\b|\\bht\\b|\\blambai\\b|\\blength\\b|कद|ऊंचाई|लम्बाई)\\s*(?:is|hai|he|h|:|-|approx|lagbhag)?\\s*(${NUMBER_EXPR_PATTERN})(?:\\s*(?:cm|cms|semi|centimeter|centimeters|सेमी|सेंटीमीटर))?`,
@@ -1142,30 +1272,58 @@ function extractHeightCm(text: string): number | null {
   return null;
 }
 
+const THR_MENTION_RE = /(?:\bthr\b|take\s+home|sukha\s+ration|dry\s+ration|panjiri|टीएचआर|सूखा\s+राशन|पंजीरी)/i;
+const HCM_MENTION_RE = /(?:\bhcm\b|hot\s+cooked|garam\s+khana|garm\s+khana|khichdi|daliya|एचसीएम|गर्म\s+खाना|खिचड़ी)/i;
+const GENERIC_RATION_RE = /(?:\bration\b|\bkhana\b|राशन)/i;
+const NEGATION_RE = /(?:\bnahi\b|\bnahin\b|\bna\b|\bno\b|\bnot\b|\bband\b|\bnone\b|\bnil\b|नहीं|ना(?=\s|$))/i;
+const GIVEN_RE = /(?:\bdiya\b|\bde\s+diya\b|\bmila\b|\bgiven\b|दिया|मिला)/i;
+
+/**
+ * Ration is decided per clause so that negating one ration does not negate another:
+ * "HCM diya, THR nahi diya" -> HCM (D-4 #11). A clause is split on punctuation and on
+ * "aur / lekin / par / but"; a clause mentioning a ration is positive unless it is negated.
+ */
 function extractRation(text: string): RationType {
-  const norm = text.toLowerCase();
+  const clauses = text
+    .toLowerCase()
+    .split(/[,.;।\n]|\b(?:aur|lekin|par|but|and)\b|और|लेकिन|पर/)
+    .map((clause) => clause.trim())
+    .filter(Boolean);
 
-  if (
-    /(?:ration|thr|hcm|khana|राशन)\s*(?:nahi|nahin|na|band|none|nil|not\s+given|नहीं)/i.test(norm) ||
-    /(?:no\s+ration|ration\s+not\s+given|khana\s+nahi|nahi\s+diya|nahin\s+diya|nahi\s+mila|नहीं\s+दिया|नहीं\s+मिला)/i.test(
-      norm
-    )
-  ) {
-    return 'NONE';
+  let thrPositive = false;
+  let hcmPositive = false;
+  let anyNegated = false;
+  let genericPositive = false;
+
+  for (const clause of clauses) {
+    const negated = NEGATION_RE.test(clause);
+    const mentionsThr = THR_MENTION_RE.test(clause);
+    const mentionsHcm = HCM_MENTION_RE.test(clause);
+
+    if (mentionsThr || mentionsHcm) {
+      if (negated) {
+        anyNegated = true;
+      } else {
+        if (mentionsThr) thrPositive = true;
+        if (mentionsHcm) hcmPositive = true;
+      }
+      continue;
+    }
+
+    if (GENERIC_RATION_RE.test(clause)) {
+      if (negated) anyNegated = true;
+      else if (GIVEN_RE.test(clause)) genericPositive = true;
+      continue;
+    }
+
+    // "nahi diya" / "nahi mila" on its own still means nothing was given
+    if (negated && GIVEN_RE.test(clause)) anyNegated = true;
   }
 
-  if (/(?:\bthr\b|take\s+home|sukha\s+ration|dry\s+ration|panjiri|टीएचआर|सूखा\s+राशन|पंजीरी)/i.test(norm)) {
-    return 'THR';
-  }
-
-  if (/(?:\bhcm\b|hot\s+cooked|garam\s+khana|garm\s+khana|khichdi|daliya|एचसीएम|गर्म\s+खाना|खिचड़ी)/i.test(norm)) {
-    return 'HCM';
-  }
-
-  if (/(?:ration|राशन)\s*(?:diya|de\s+diya|mila|given|दिया|मिला)/i.test(norm)) {
-    return 'THR';
-  }
-
+  if (thrPositive) return 'THR';
+  if (hcmPositive) return 'HCM';
+  if (anyNegated) return 'NONE';
+  if (genericPositive) return 'THR';
   return 'UNKNOWN';
 }
 
@@ -1181,25 +1339,26 @@ function extractAgeGroup(text: string): AgeGroup {
     'i'
   );
   const monthsMatch = norm.match(monthsRe);
-  if (monthsMatch?.[1]) {
-    const months = parseHindiNumberExpression(monthsMatch[1]);
-    if (months !== null) {
-      if (months <= 6) return '0-6m';
-      if (months <= 36) return '6m-3y';
-      return '3y-6y';
-    }
-  }
+  const months = monthsMatch?.[1] ? parseHindiNumberExpression(monthsMatch[1]) : null;
 
   const yearsRe = new RegExp(
     `(${NUMBER_EXPR_PATTERN})\\s*(?:saal|sal|varsh|year|years|yr|yrs|साल|वर्ष)(?:\\b|$)`,
     'i'
   );
   const yearsMatch = norm.match(yearsRe);
-  if (yearsMatch?.[1]) {
-    const years = parseHindiNumberExpression(yearsMatch[1]);
-    if (years !== null) {
-      return years < 3 ? '6m-3y' : '3y-6y';
-    }
+  const years = yearsMatch?.[1] ? parseHindiNumberExpression(yearsMatch[1]) : null;
+
+  // Years and months are combined: "2 saal 6 mahine" = 30 months -> 6m-3y (D-4 #7).
+  if (years !== null) {
+    const totalMonths = years * 12 + (months ?? 0);
+    if (totalMonths <= 6) return '0-6m';
+    return totalMonths < 36 ? '6m-3y' : '3y-6y';
+  }
+
+  if (months !== null) {
+    if (months <= 6) return '0-6m';
+    if (months <= 36) return '6m-3y';
+    return '3y-6y';
   }
 
   return 'unknown';
@@ -1212,12 +1371,23 @@ function extractChildAndMotherNames(
   let childName = '';
   let motherName: string | null = null;
 
+  // Mother phrase: "maa Sunita", "maa ka naam hai Meena Kumari" (D-4 #3), "मां सुनीता देवी" (D-4 #5).
   const maaMatch = text.match(
-    /(?:\bmaa\b|\bma\b|\bmata\b|\bmother\b|माँ|माता)\s*(?:ka\s+naam|name|ji)?\s*[:\-]?\s*([^\n]+)/i
+    /(?:\bmaa\b|\bma\b|\bmata\b|\bmother\b|माँ|मां|माता)(?:\s+(?:ka|ki|ke|का|की|के)(?=\s|$))?(?:\s*(?:naam|name|नाम|ji|जी)(?=[\s:\-,]|$))?(?:\s*(?:hai|is|है)(?=[\s:\-,]|$))?\s*[:\-]?\s*([^\n]+)/i
   );
-  if (maaMatch?.[1]) {
+  // Text used for the child's name: the mother phrase and the worker's own "mera naam ..." are
+  // removed so a generic "naam" cue cannot pick up either name (D-4 #3, #4).
+  let textForChild = text;
+  if (maaMatch?.[1] && maaMatch.index !== undefined) {
     motherName = takeCleanNameTokens(maaMatch[1], 3);
+    const separatorIdx = maaMatch[1].search(NAME_SEGMENT_SPLIT_RE);
+    const rest = separatorIdx === -1 ? '' : maaMatch[1].slice(separatorIdx);
+    textForChild = `${text.slice(0, maaMatch.index)} ${rest}`;
   }
+  textForChild = textForChild.replace(
+    /(?:\b(?:mera|meri|my)\s+(?:naam|name)|मेरा\s+नाम)\s*(?:hai|is|है)?\s*[^,.;:|/\n।]*/gi,
+    ' '
+  );
 
   const relationMatch = text.match(
     /(.*?)(\bki\s+(?:beti|bachi|bachchi)\b|\bka\s+(?:beta|bacha|bachcha)\b|की\s+बेटी|का\s+बेटा)\s*([^\n]*)/i
@@ -1275,7 +1445,17 @@ function extractChildAndMotherNames(
   }
 
   if (!childName) {
-    const explicitChildMatch = text.match(
+    // Most explicit first: "bachche ka naam Rohan" (D-4 #4).
+    const childNamePhraseMatch = textForChild.match(
+      /(?:\b(?:bachche|bachhe|bacche|bachcha|bacha|bachchi|bachi|bacchi|child|baby)(?:'s)?\s+(?:ka|ki|ke\s+)?\s*(?:naam|name)|बच्चे\s+का\s+नाम)\s*(?:hai|is|है|:|-)?\s*([^\n]+)/i
+    );
+    if (childNamePhraseMatch?.[1]) {
+      childName = takeCleanNameTokens(childNamePhraseMatch[1], 2) ?? '';
+    }
+  }
+
+  if (!childName) {
+    const explicitChildMatch = textForChild.match(
       /(?:\bbacha\b|\bbachcha\b|\bbacchi\b|\bchild\b|\bnaam\b|\bname\b|बच्चा|नाम)\s*(?:hai|is|:|-)?\s*([^\n]+)/i
     );
     if (explicitChildMatch?.[1]) {
@@ -1284,7 +1464,7 @@ function extractChildAndMotherNames(
   }
 
   if (!childName) {
-    const leading = takeCleanNameTokens(text, 2);
+    const leading = takeCleanNameTokens(textForChild, 2);
     if (leading && (!motherName || normalizeName(leading) !== normalizeName(motherName))) {
       childName = leading;
     }
@@ -1386,6 +1566,47 @@ function resolveMetadataForResult(params: {
   };
 }
 
+const CONFIRMATION_WORDS = new Set([
+  'haan',
+  'haa',
+  'han',
+  'ha',
+  'ji',
+  'jee',
+  'sahi',
+  'sahee',
+  'hai',
+  'he',
+  'theek',
+  'thik',
+  'theek',
+  'ok',
+  'okay',
+  'yes',
+  'correct',
+  'right',
+  'bilkul',
+  'hmm',
+  'done',
+  'हाँ',
+  'हां',
+  'जी',
+  'सही',
+  'है',
+  'ठीक',
+  'बिल्कुल',
+]);
+
+/** True when the whole utterance is only a confirmation ("Sahi hai", "haan ji, theek hai"). */
+function isConfirmationOnly(transcript: string): boolean {
+  const tokens = transcript
+    .toLowerCase()
+    .replace(/[,.!?;:।"'()\-]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  return tokens.length > 0 && tokens.length <= 6 && tokens.every((token) => CONFIRMATION_WORDS.has(token));
+}
+
 export function parseHinglishVisitFallback(req: {
   transcript?: string;
   roster: RosterChild[];
@@ -1428,7 +1649,10 @@ export function parseHinglishVisitFallback(req: {
   const heightCm = extractHeightCm(transcript);
   const rationGiven = extractRation(transcript);
   const ageGroupParsed = extractAgeGroup(transcript);
-  const { childName, motherName } = extractChildAndMotherNames(transcript, req.roster);
+  const extractedNames = extractChildAndMotherNames(transcript, req.roster);
+  // A bare "sahi hai" / "haan ji" is never a child's name (D-4 #13).
+  const childName = isConfirmationOnly(transcript) ? '' : extractedNames.childName;
+  const motherName = extractedNames.motherName;
 
   const detectedCode =
     req.detectedLanguageHint ?? detectLanguageFromText(transcript, req.language);
@@ -1437,12 +1661,49 @@ export function parseHinglishVisitFallback(req: {
       ? getLanguageOption(req.readbackMode).id
       : detectedCode;
 
+  // "Sahi hai" / "haan ji, theek hai" with a draft open is a confirmation, not a child called
+  // "Sahi" (D-4 #13). There is no confirm tool, so answer with a prompt and leave the draft as is.
+  if (req.activeDraft && isConfirmationOnly(transcript)) {
+    const promptHindi = 'ठीक है। ड्राफ्ट में कोई बदलाव नहीं — सेव करने के लिए "Confirm & Save" दबाएँ।';
+    const defaultPrompt =
+      targetReadbackId === 'en'
+        ? 'Okay, no changes to the draft. Tap "Confirm & Save" to save it.'
+        : promptHindi;
+    const meta = resolveMetadataForResult({
+      transcript,
+      language: req.language,
+      formOutputLanguage: req.formOutputLanguage,
+      readbackMode: req.readbackMode,
+      detectedLanguageHint: detectedCode,
+      sttSource: req.sttSource,
+      defaultReadbackHindi: defaultPrompt,
+    });
+    return {
+      tool: 'ask_clarification',
+      args: {
+        reason: 'Worker confirmed the open draft; no fields changed. Tap "Confirm & Save" to save it.',
+        prompt_hindi: promptHindi,
+      },
+      guardrails: [],
+      extractionSource,
+      ...meta,
+    };
+  }
+
+  // Same child as the open draft (and no different mother spoken) = an update, not a new visit (D-4 #14).
+  const isSameChildAsDraft =
+    Boolean(req.activeDraft) &&
+    Boolean(childName) &&
+    normalizeName(childName) === normalizeName(req.activeDraft?.child_name) &&
+    (!motherName || normalizeName(motherName) === normalizeName(req.activeDraft?.mother_name));
+
   const isCorrectionIntent =
     Boolean(req.activeDraft) &&
     (/^(?:nahi|nahin|no|galat|sorry|change|update|sahi|actually|correction|नहीं|गलत)\b/i.test(
       transcript
     ) ||
-      !childName);
+      !childName ||
+      isSameChildAsDraft);
 
   if (req.activeDraft && isCorrectionIntent) {
     const patchCandidates: Array<{ field: VisitFieldName; value: string; labelHi: string }> = [];
@@ -1467,7 +1728,7 @@ export function parseHinglishVisitFallback(req: {
         labelHi: `राशन ${rationGiven}`,
       });
     }
-    if (motherName) {
+    if (motherName && normalizeName(motherName) !== normalizeName(req.activeDraft.mother_name)) {
       patchCandidates.push({
         field: 'mother_name',
         value: motherName,
@@ -1482,18 +1743,21 @@ export function parseHinglishVisitFallback(req: {
       });
     }
 
-    if (patchCandidates.length === 1) {
+    // Every spoken field is merged into the open draft; untouched fields and draft metadata
+    // (id, sourceQueueId, entryMode, ...) are preserved by applyFieldPatch.
+    if (patchCandidates.length >= 1) {
       const patch = patchCandidates[0];
-      const readbackHindi = `${req.activeDraft.child_name} का ${patch.labelHi} अपडेट किया। सही है?`;
+      const labelsHi = patchCandidates.map((p) => p.labelHi).join(', ');
+      const readbackHindi = `${req.activeDraft.child_name} का ${labelsHi} अपडेट किया। सही है?`;
       const defaultReadback =
         targetReadbackId === 'en'
-          ? `Updated ${req.activeDraft.child_name}'s ${patch.field} to ${patch.value}. Is this right?`
+          ? `Updated ${req.activeDraft.child_name}'s ${patchCandidates
+              .map((p) => `${p.field} to ${p.value}`)
+              .join(', ')}. Is this right?`
           : readbackHindi;
-      const patchedDraft = applyFieldPatch(
-        req.activeDraft,
-        patch.field,
-        patch.value,
-        defaultReadback
+      const patchedDraft = patchCandidates.reduce(
+        (draft, p) => applyFieldPatch(draft, p.field, p.value, defaultReadback),
+        req.activeDraft
       );
       const guardrails = evaluateWhoGuardrails(patchedDraft, req.roster);
       const meta = resolveMetadataForResult({
