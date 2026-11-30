@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
+import { LazyMotion, MotionConfig, domAnimation } from 'motion/react';
 import {
   AlertTriangle,
   ClipboardList,
   Clock,
-  Download,
   Mic,
 } from 'lucide-react';
 import { AajKiListScreen } from './components/AajKiListScreen';
@@ -26,15 +26,14 @@ import {
   type RosterChild,
   type SupportedLangCode,
 } from './core/types';
+import { formatFriendlySyncError } from './utils/errorMessages';
 import {
   extractBase64FromDataUrl,
   loadLanguage,
-  loadOfflineMode,
   loadOfflineQueue,
   loadRoster,
   loadVisits,
   saveLanguage,
-  saveOfflineMode,
   saveOfflineQueue,
   saveVisits,
 } from './utils/storage';
@@ -46,8 +45,15 @@ function createId(prefix: string): string {
 
 export default function App() {
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('record');
-  const [isOffline, setIsOffline] = useState<boolean>(() => loadOfflineMode());
+  const [isOffline, setIsOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
   const [selectedLang, setSelectedLang] = useState<SupportedLangCode>(() => loadLanguage());
+  const [isOdiaFontReady, setIsOdiaFontReady] = useState<boolean>(() =>
+    typeof document !== 'undefined' && 'fonts' in document
+      ? document.fonts.check('500 12px "Noto Sans Oriya"', 'ଓଡ଼ିଆ')
+      : true
+  );
   const [apiKeyConfigured, setApiKeyConfigured] = useState<boolean | null>(null);
   const [visits, setVisits] = useState<ChildVisit[]>(() => loadVisits());
   const [queue, setQueue] = useState<QueuedVoiceNote[]>(() => loadOfflineQueue());
@@ -91,8 +97,36 @@ export default function App() {
   }, [queue]);
 
   useEffect(() => {
-    saveOfflineMode(isOffline);
-  }, [isOffline]);
+    const onOffline = () => {
+      setIsOffline(true);
+      setExtractionError(null);
+    };
+    const onOnline = () => setIsOffline(false);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isOdiaFontReady || typeof document === 'undefined' || !('fonts' in document)) return;
+    let active = true;
+    document.fonts
+      .load('500 12px "Noto Sans Oriya"', 'ଓଡ଼ିଆ')
+      .then(() => {
+        if (active && document.fonts.check('500 12px "Noto Sans Oriya"', 'ଓଡ଼ିଆ')) {
+          setIsOdiaFontReady(true);
+        }
+      })
+      .catch(() => {
+        // Keep clean (OR) ASCII fallback if font fails to load
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOdiaFontReady]);
 
   useEffect(() => {
     saveLanguage(selectedLang);
@@ -278,7 +312,7 @@ export default function App() {
       applyAiResultToWorkspace(result, { transcript: payload.transcript });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to reach BolNote extraction API.';
-      setExtractionError(msg);
+      setExtractionError(formatFriendlySyncError(msg));
     } finally {
       setIsExtracting(false);
     }
@@ -364,7 +398,8 @@ export default function App() {
       });
       setActiveScreen('record');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Sync failed';
+      const rawMsg = err instanceof Error ? err.message : 'Sync failed';
+      const msg = formatFriendlySyncError(rawMsg);
       setQueue((prev) =>
         prev.map((q) => (q.id === item.id ? { ...q, status: 'error', errorMessage: msg } : q))
       );
@@ -404,67 +439,110 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-slate-900">
-      {/* Desktop Top Bar (Strict 3-zone Top Bar Contract) */}
-      <header className="hidden md:block sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
-          <button
-            type="button"
-            onClick={() => setActiveScreen('record')}
-            className="text-xl font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            BolNote
-          </button>
+  const getLanguageButtonLabel = (code: SupportedLangCode, nativeLabel: string) =>
+    code === 'or-IN' && !isOdiaFontReady ? 'Odia (OR)' : nativeLabel;
 
-          {/* Zone 2: Clean single-line text nav links */}
-          <nav className="flex items-center gap-8 text-sm font-medium" aria-label="Primary navigation">
+  return (
+    <MotionConfig reducedMotion="user">
+      <LazyMotion features={domAnimation}>
+        <div className="min-h-screen flex flex-col bg-[#FAFAFA] text-slate-900">
+          {/* Desktop Top Bar (Strict 3-zone Top Bar Contract) */}
+          <header className="hidden md:block sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-black/[0.06]">
+            <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+              {/* Zone 1: Single-line Brand Wordmark */}
+              <button
+                type="button"
+                onClick={() => setActiveScreen('record')}
+                className="text-xl font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                BolNote
+              </button>
+
+              {/* Zone 2: Clean single-line text nav links */}
+              <nav className="flex items-center gap-8 text-sm font-medium" aria-label="Primary navigation">
+                <button
+                  type="button"
+                  onClick={() => setActiveScreen('record')}
+                  aria-current={activeScreen === 'record' ? 'page' : undefined}
+                  className={`py-2 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    activeScreen === 'record'
+                      ? 'border-teal-700 text-teal-800 font-semibold'
+                      : 'border-transparent text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Record &amp; Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveScreen('pending')}
+                  aria-current={activeScreen === 'pending' ? 'page' : undefined}
+                  className={`py-2 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    activeScreen === 'pending'
+                      ? 'border-teal-700 text-teal-800 font-semibold'
+                      : 'border-transparent text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Pending Sync ({queue.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveScreen('summary')}
+                  aria-current={activeScreen === 'summary' ? 'page' : undefined}
+                  className={`py-2 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    activeScreen === 'summary'
+                      ? 'border-teal-700 text-teal-800 font-semibold'
+                      : 'border-transparent text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Aaj ki List ({visits.length})
+                </button>
+              </nav>
+
+              {/* Zone 3: Language Switcher */}
+              <div className="flex items-center shrink-0">
+                <div
+                  className="inline-flex items-center p-0.5 bg-[#F5F5F7] border border-black/[0.06] rounded-xl"
+                  role="group"
+                  aria-label="Voice and readback language"
+                  data-testid="language-switcher"
+                >
+                  {SUPPORTED_LANGUAGES.map((lang) => (
+                    <button
+                      key={lang.code}
+                      type="button"
+                      onClick={() => setSelectedLang(lang.code)}
+                      aria-pressed={selectedLang === lang.code}
+                      aria-label={`${lang.englishLabel} (${lang.nativeLabel})`}
+                      data-lang={lang.code}
+                      className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                        selectedLang === lang.code
+                          ? 'bg-white text-teal-800 shadow-xs font-semibold'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {getLanguageButtonLabel(lang.code, lang.nativeLabel)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </header>
+
+          {/* Mobile Compact Sticky Top Bar (56px) */}
+          <header className="md:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-black/[0.06] h-14 px-3 flex items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => setActiveScreen('record')}
-              aria-current={activeScreen === 'record' ? 'page' : undefined}
-              className={`py-2 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                activeScreen === 'record'
-                  ? 'border-teal-700 text-teal-800 font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
+              className="text-base font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Record &amp; Confirm
+              BolNote
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveScreen('pending')}
-              aria-current={activeScreen === 'pending' ? 'page' : undefined}
-              className={`py-2 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                activeScreen === 'pending'
-                  ? 'border-teal-700 text-teal-800 font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Pending Sync ({queue.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveScreen('summary')}
-              aria-current={activeScreen === 'summary' ? 'page' : undefined}
-              className={`py-2 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                activeScreen === 'summary'
-                  ? 'border-teal-700 text-teal-800 font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Aaj ki List ({visits.length})
-            </button>
-          </nav>
 
-          {/* Zone 3: Language Switcher & Primary Action */}
-          <div className="flex items-center gap-2.5 shrink-0">
             <div
-              className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-xl"
+              className="inline-flex items-center p-0.5 bg-[#F5F5F7] border border-black/[0.06] rounded-lg overflow-x-auto min-w-0"
               role="group"
               aria-label="Voice and readback language"
-              data-testid="language-switcher"
+              data-testid="mobile-language-switcher"
             >
               {SUPPORTED_LANGUAGES.map((lang) => (
                 <button
@@ -474,73 +552,25 @@ export default function App() {
                   aria-pressed={selectedLang === lang.code}
                   aria-label={`${lang.englishLabel} (${lang.nativeLabel})`}
                   data-lang={lang.code}
-                  className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  className={`min-h-[30px] px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                     selectedLang === lang.code
                       ? 'bg-white text-teal-800 shadow-xs font-semibold'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-600'
                   }`}
                 >
-                  {lang.nativeLabel}
+                  {getLanguageButtonLabel(lang.code, lang.nativeLabel)}
                 </button>
               ))}
             </div>
 
             <button
               type="button"
-              onClick={handleExportCsv}
-              disabled={visits.length === 0}
-              className="min-h-[40px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45 transition-colors cursor-pointer"
+              onClick={() => setActiveScreen('summary')}
+              className="min-h-[36px] px-2.5 py-1 text-xs font-semibold text-teal-800 hover:bg-teal-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Download className="w-3.5 h-3.5" aria-hidden="true" />
-              Export CSV
+              Aaj: {visits.length}
             </button>
-          </div>
-        </div>
-      </header>
-
-      {/* Mobile Compact Sticky Top Bar (56px) */}
-      <header className="md:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 h-14 px-3 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => setActiveScreen('record')}
-          className="text-base font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          BolNote
-        </button>
-
-        <div
-          className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-lg overflow-x-auto min-w-0"
-          role="group"
-          aria-label="Voice and readback language"
-          data-testid="mobile-language-switcher"
-        >
-          {SUPPORTED_LANGUAGES.map((lang) => (
-            <button
-              key={lang.code}
-              type="button"
-              onClick={() => setSelectedLang(lang.code)}
-              aria-pressed={selectedLang === lang.code}
-              aria-label={`${lang.englishLabel} (${lang.nativeLabel})`}
-              data-lang={lang.code}
-              className={`min-h-[30px] px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                selectedLang === lang.code
-                  ? 'bg-white text-teal-800 shadow-xs font-semibold'
-                  : 'text-slate-600'
-              }`}
-            >
-              {lang.nativeLabel}
-            </button>
-          ))}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setActiveScreen('summary')}
-          className="min-h-[36px] px-2.5 py-1 text-xs font-semibold text-teal-800 hover:bg-teal-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          Aaj: {visits.length}
-        </button>
-      </header>
+          </header>
 
       {/* Main Content Workspace */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-24 md:pb-12 space-y-5">
@@ -692,6 +722,8 @@ export default function App() {
           <span className="text-[11px] leading-none">Aaj ki List</span>
         </button>
       </nav>
-    </div>
+        </div>
+      </LazyMotion>
+    </MotionConfig>
   );
 }

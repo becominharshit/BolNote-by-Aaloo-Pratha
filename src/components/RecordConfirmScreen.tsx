@@ -1,14 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, m } from 'motion/react';
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   Mic,
   MicOff,
   Pause,
   PenLine,
   Play,
   Send,
+  Sparkles,
   Square,
   Trash2,
   UserCheck,
@@ -116,6 +119,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   const [recordingSec, setRecordingSec] = useState(0);
   const [micError, setMicError] = useState<string | null>(null);
   const [transcriptInput, setTranscriptInput] = useState('');
+  const [samplesOpen, setSamplesOpen] = useState(false);
   const [isPlayingRefAudio, setIsPlayingRefAudio] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [lastFailedInput, setLastFailedInput] = useState<{
@@ -172,6 +176,8 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
 
   const hasWhoRangeError = liveGuardrails.some((g) => g.severity === 'error');
   const duplicateIssue = liveGuardrails.find((g) => g.code === 'DUPLICATE_CHILD_NAME');
+  const currentStep: 'ready' | 'listening' | 'confirm' =
+    isRecording || isExtracting ? 'listening' : activeDraft ? 'confirm' : 'ready';
 
   const handleSpeakReadback = (text: string) => {
     onToggleSpeak(text);
@@ -420,209 +426,305 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
 
       {/* Main 2-column responsive layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
-        {/* Left column: Voice Capture Studio */}
-        <section
-          aria-label="Voice recorder"
-          data-speech-lang={selectedLang}
-          className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900">
-                {activeDraft && !isOffline
-                  ? 'Voice Correction (बोलकर सुधारें)'
-                  : 'Voice Capture (बोलकर लिखें)'}
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                {isOffline
-                  ? 'Offline mode active · Clips queue locally until online'
-                  : activeDraft
-                    ? 'Speak a correction like "Nahi, wajan 8.2 kilo hai"'
-                    : 'Hindi, Hinglish, Haryanvi, Bhojpuri, Marathi, Tamil, Odia'}
-              </p>
-            </div>
-          </div>
-
-          {/* Big Tactile Mic Button */}
-          <div className="flex flex-col items-center justify-center py-5 px-4 bg-slate-50/80 border border-slate-200/80 rounded-2xl">
-            <button
-              type="button"
-              onClick={handleToggleMic}
-              disabled={isExtracting}
-              data-speech-lang={selectedLang}
-              aria-label={
-                isRecording
-                  ? 'Stop voice recording'
-                  : isOffline
-                    ? 'Record offline voice note'
+        {/* Left column: Voice Capture Studio + Collapsible Demo Quick Samples */}
+        <div className="lg:col-span-5 space-y-4">
+          <section
+            aria-label="Voice recorder"
+            data-speech-lang={selectedLang}
+            className="bg-white border border-black/[0.06] squircle-card p-5 sm:p-6 space-y-5"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  {activeDraft && !isOffline
+                    ? 'Voice Correction (बोलकर सुधारें)'
+                    : 'Voice Capture (बोलकर लिखें)'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {isOffline
+                    ? 'Offline mode active · Clips queue locally until online'
                     : activeDraft
-                      ? 'Record voice correction for active draft'
-                      : 'Start voice recording'
-              }
-              className={`relative w-24 h-24 sm:w-28 sm:h-28 rounded-full flex items-center justify-center transition-transform active:scale-95 focus-visible:ring-4 focus-visible:ring-teal-500/30 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-                isRecording
-                  ? 'bg-red-600 text-white shadow-lg shadow-red-600/25'
-                  : isOffline
-                    ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-lg shadow-amber-600/20'
-                    : 'bg-teal-700 hover:bg-teal-800 text-white shadow-lg shadow-teal-700/20'
-              }`}
-            >
-              {isRecording ? (
-                <Square className="w-9 h-9 fill-current" aria-hidden="true" />
-              ) : (
-                <Mic className="w-10 h-10" aria-hidden="true" />
-              )}
-            </button>
-
-            <div className="mt-4 text-center space-y-1.5">
-              {isRecording ? (
-                <>
-                  <div className="flex items-center justify-center gap-1 h-5" aria-hidden="true">
-                    {[0, 120, 240, 160, 80].map((delay, i) => (
-                      <span
-                        key={i}
-                        className="w-1 h-4 bg-red-600 rounded-full animate-voice-wave"
-                        style={{ animationDelay: `${delay}ms` }}
-                      />
-                    ))}
-                  </div>
-                  <p className="text-sm font-semibold text-red-700 font-mono tabular-nums">
-                    Recording · {formatTimer(recordingSec)}
-                  </p>
-                  <p className="text-xs text-slate-500">Tap button to stop &amp; process</p>
-                </>
-              ) : isExtracting ? (
-                <>
-                  <p className="text-sm font-semibold text-teal-800">
-                    Extracting visit details...
-                  </p>
-                  <p className="text-xs text-slate-500">Normalizing numbers &amp; running WHO checks</p>
-                </>
-              ) : (
-                <>
-                  <p className="text-sm font-semibold text-slate-900">
-                    {isOffline
-                      ? 'Tap to Record Offline'
-                      : activeDraft
-                        ? 'Tap to Speak Correction'
-                        : 'Tap to Speak Child Visit'}
-                  </p>
-                  <p className="text-xs text-slate-500">
-                    e.g. &ldquo;Aarav, maa Sunita, wajan saadhe aath kilo, THR diya&rdquo;
-                  </p>
-                </>
-              )}
-            </div>
-          </div>
-
-          {micError && (
-            <div
-              role="alert"
-              className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900"
-            >
-              <MicOff className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
-              <span>{micError}</span>
-            </div>
-          )}
-
-          {extractionError && (
-            <div
-              role="alert"
-              className="p-3.5 rounded-xl bg-red-50 border border-red-200 space-y-2.5 text-xs text-red-900"
-            >
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" aria-hidden="true" />
-                <span>{extractionError}</span>
+                      ? 'Correction mode · Speak only the field to change'
+                      : 'Hindi, Hinglish, Haryanvi, Bhojpuri, Marathi, Tamil, Odia'}
+                </p>
               </div>
-              {lastFailedInput && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onQueueCurrentInput(lastFailedInput);
-                    setLastFailedInput(null);
-                    setQueueToast('Saved to Offline Pending Sync queue.');
-                  }}
-                  className="min-h-[40px] px-3 py-1.5 rounded-lg bg-white border border-red-300 text-red-800 font-medium hover:bg-red-100/60 transition-colors cursor-pointer"
-                >
-                  Save to Offline Queue Instead
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Voice Transcript Input & 1-Tap Hindi Field Samples */}
-          <form onSubmit={handleSubmitTranscript} className="space-y-2.5 pt-2 border-t border-slate-100">
-            <label
-              htmlFor="voice-transcript-input"
-              className="block text-xs font-medium text-slate-700"
-            >
-              Spoken Hinglish / Hindi Note (without mic or quick test)
-            </label>
-            <div className="flex gap-2">
-              <input
-                id="voice-transcript-input"
-                type="text"
-                value={transcriptInput}
-                onChange={(e) => setTranscriptInput(e.target.value)}
-                placeholder={
-                  activeDraft && !isOffline
-                    ? 'Nahi, wajan 8.2 kilo hai...'
-                    : 'Aarav, maa Sunita, wajan saadhe aath kilo, THR...'
-                }
-                className="flex-1 min-h-[44px] px-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-teal-600 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={isExtracting || !transcriptInput.trim()}
-                aria-label={isOffline ? 'Queue voice note offline' : 'Extract visit from transcript'}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 transition-colors cursor-pointer"
-              >
-                <Send className="w-4 h-4" aria-hidden="true" />
-                {isOffline ? 'Queue' : 'Extract'}
-              </button>
-            </div>
-          </form>
-
-          {/* Quick Field Sample Utterances */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-500">Quick Field Samples</span>
               <button
                 type="button"
                 onClick={() => onStartManualDraft()}
-                className="min-h-[36px] px-2.5 text-xs font-medium text-teal-700 hover:text-teal-900 inline-flex items-center gap-1 cursor-pointer"
+                className="min-h-[36px] px-2.5 py-1 rounded-lg text-xs font-medium text-teal-700 hover:bg-teal-50 hover:text-teal-900 inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
               >
                 <PenLine className="w-3.5 h-3.5" aria-hidden="true" />
                 Manual Entry
               </button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {SAMPLE_UTTERANCES.map((sample) => {
-                const disabled =
-                  isExtracting || (sample.requiresActiveDraft && (!activeDraft || isOffline));
+
+            {/* 3-step Flow Indicator: Ready -> Listening -> Confirm */}
+            <div
+              data-testid="voice-step-indicator"
+              className="grid grid-cols-3 gap-1.5 p-1 bg-[#F5F5F7] border border-black/[0.05] rounded-xl text-[11px] font-medium"
+            >
+              {(
+                [
+                  { id: 'ready', label: '1. Ready' },
+                  { id: 'listening', label: '2. Listening' },
+                  { id: 'confirm', label: '3. Confirm' },
+                ] as const
+              ).map((step) => {
+                const isActive = currentStep === step.id;
+                const activeClasses =
+                  step.id === 'listening' && isRecording
+                    ? 'bg-red-600 text-white shadow-xs font-semibold'
+                    : 'bg-teal-700 text-white shadow-xs font-semibold';
                 return (
-                  <button
-                    key={sample.id}
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => void handleSubmitTranscript(undefined, sample.transcript)}
-                    className="min-h-[44px] text-left px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                  <div
+                    key={step.id}
+                    data-active={isActive ? 'true' : 'false'}
+                    className={`py-1.5 px-2 rounded-lg text-center whitespace-nowrap transition-colors ${
+                      isActive ? activeClasses : 'text-slate-500'
+                    }`}
                   >
-                    <div className="text-xs font-semibold text-slate-800 truncate">
-                      {sample.label}
-                    </div>
-                    <div className="text-[11px] text-slate-500 truncate mt-0.5">{sample.hint}</div>
-                  </button>
+                    {step.label}
+                  </div>
                 );
               })}
             </div>
+
+            {/* Big Tactile Mic Button with Listening Pulse Ring */}
+            <div className="flex flex-col items-center justify-center py-6 px-4 bg-[#F5F5F7] border border-black/[0.05] rounded-2xl">
+              <div className="relative flex items-center justify-center w-32 h-32">
+                {isRecording && (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-2 rounded-full bg-red-500/25 animate-mic-pulse pointer-events-none"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-2 rounded-full bg-red-500/20 animate-mic-pulse pointer-events-none"
+                      style={{ animationDelay: '550ms' }}
+                    />
+                  </>
+                )}
+                {!isRecording && isExtracting && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-2 rounded-full bg-teal-600/20 animate-mic-breathe pointer-events-none"
+                  />
+                )}
+                <m.button
+                  type="button"
+                  onClick={handleToggleMic}
+                  disabled={isExtracting}
+                  data-speech-lang={selectedLang}
+                  whileHover={isExtracting ? undefined : { scale: 1.03 }}
+                  whileTap={isExtracting ? undefined : { scale: 0.96 }}
+                  transition={{ type: 'spring', stiffness: 380, damping: 30 }}
+                  aria-label={
+                    isRecording
+                      ? 'Stop voice recording'
+                      : isOffline
+                        ? 'Record offline voice note'
+                        : activeDraft
+                          ? 'Record voice correction for active draft'
+                          : 'Start voice recording'
+                  }
+                  className={`relative z-10 w-24 h-24 sm:w-28 sm:h-28 rounded-full flex items-center justify-center focus-visible:ring-4 focus-visible:ring-teal-500/30 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-200 ${
+                    isRecording
+                      ? 'bg-red-600 text-white shadow-lg shadow-red-600/25'
+                      : isOffline
+                        ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-lg shadow-amber-600/20'
+                        : 'bg-teal-700 hover:bg-teal-800 text-white shadow-lg shadow-teal-700/20'
+                  }`}
+                >
+                  {isRecording ? (
+                    <Square className="w-9 h-9 fill-current" aria-hidden="true" />
+                  ) : (
+                    <Mic className="w-10 h-10" aria-hidden="true" />
+                  )}
+                </m.button>
+              </div>
+
+              <div className="mt-3 text-center space-y-1.5">
+                {isRecording ? (
+                  <>
+                    <div className="flex items-center justify-center gap-1 h-5" aria-hidden="true">
+                      {[0, 120, 240, 160, 80].map((delay, i) => (
+                        <span
+                          key={i}
+                          className="w-1 h-4 bg-red-600 rounded-full animate-voice-wave"
+                          style={{ animationDelay: `${delay}ms` }}
+                        />
+                      ))}
+                    </div>
+                    <p className="text-sm font-semibold text-red-700 font-mono tabular-nums">
+                      Listening · {formatTimer(recordingSec)}
+                    </p>
+                    <p className="text-xs text-slate-500">Tap button to stop &amp; process</p>
+                  </>
+                ) : isExtracting ? (
+                  <>
+                    <p className="text-sm font-semibold text-teal-800">
+                      Extracting visit details...
+                    </p>
+                    <p className="text-xs text-slate-500">Normalizing numbers &amp; running WHO checks</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-sm font-semibold text-slate-900">
+                      {isOffline
+                        ? 'Tap to Record Offline'
+                        : activeDraft
+                          ? 'Tap to Speak Correction'
+                          : 'Tap to Speak Child Visit'}
+                    </p>
+                    <p className="text-xs text-slate-500" data-testid="mic-helper-text">
+                      {activeDraft && !isOffline
+                        ? 'e.g. "Nahi, wajan 8.2 kilo hai"'
+                        : 'e.g. "Aarav, maa Sunita, wajan saadhe aath kilo, THR diya"'}
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {micError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900"
+              >
+                <MicOff className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+                <span>{micError}</span>
+              </div>
+            )}
+
+            {extractionError && (
+              <div
+                role="alert"
+                className="p-3.5 rounded-xl bg-red-50 border border-red-200 space-y-2.5 text-xs text-red-900"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" aria-hidden="true" />
+                  <span>{extractionError}</span>
+                </div>
+                {lastFailedInput && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onQueueCurrentInput(lastFailedInput);
+                      setLastFailedInput(null);
+                      setQueueToast('Saved to Offline Pending Sync queue.');
+                    }}
+                    className="min-h-[40px] px-3 py-1.5 rounded-lg bg-white border border-red-300 text-red-800 font-medium hover:bg-red-100/60 transition-colors cursor-pointer"
+                  >
+                    Save to Offline Queue Instead
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Voice Transcript Input */}
+            <form onSubmit={handleSubmitTranscript} className="space-y-2 pt-2 border-t border-black/[0.06]">
+              <label
+                htmlFor="voice-transcript-input"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Spoken Note (without mic or quick test)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="voice-transcript-input"
+                  type="text"
+                  value={transcriptInput}
+                  onChange={(e) => setTranscriptInput(e.target.value)}
+                  placeholder={
+                    activeDraft && !isOffline
+                      ? 'Nahi, wajan 8.2 kilo hai...'
+                      : 'Aarav, maa Sunita, wajan saadhe aath kilo, THR...'
+                  }
+                  className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2 text-sm bg-[#F5F5F7] border border-black/[0.08] squircle-control text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-teal-600 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={isExtracting || !transcriptInput.trim()}
+                  aria-label={isOffline ? 'Queue voice note offline' : 'Extract visit from transcript'}
+                  className="min-h-[44px] px-4 py-2 squircle-control bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 active:scale-[0.98] transition-all cursor-pointer"
+                >
+                  <Send className="w-4 h-4" aria-hidden="true" />
+                  {isOffline ? 'Queue' : 'Extract'}
+                </button>
+              </div>
+            </form>
+
             {apiKeyConfigured === false && !isOffline && (
               <p className="text-[11px] text-slate-500">
                 Tip: Switch to <strong className="font-semibold text-slate-700">Offline Queue</strong> to queue audio/notes, or use <strong className="font-semibold text-slate-700">Manual Entry</strong> to test WHO guardrails without an API key.
               </p>
             )}
+          </section>
+
+          {/* Collapsible Demo Quick Samples Drawer/Bar */}
+          <div
+            data-testid="demo-samples-drawer"
+            className="bg-white border border-black/[0.06] squircle-card overflow-hidden"
+          >
+            <button
+              type="button"
+              data-testid="demo-samples-toggle"
+              aria-expanded={samplesOpen}
+              onClick={() => setSamplesOpen((open) => !open)}
+              className="w-full min-h-[48px] px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50/80 transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700">
+                <Sparkles className="w-4 h-4 text-teal-700" aria-hidden="true" />
+                Demo Quick Samples
+                <span className="px-2 py-0.5 rounded-full bg-[#F5F5F7] text-[11px] font-mono text-slate-600">
+                  {SAMPLE_UTTERANCES.length}
+                </span>
+              </span>
+              <ChevronDown
+                className={`w-4 h-4 text-slate-500 transition-transform duration-200 ${
+                  samplesOpen ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+
+            <AnimatePresence initial={false}>
+              {samplesOpen && (
+                <m.div
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6 }}
+                  transition={{ type: 'spring', stiffness: 380, damping: 30 }}
+                  className="px-5 pb-4 pt-1 border-t border-black/[0.05]"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
+                    {SAMPLE_UTTERANCES.map((sample) => {
+                      const disabled =
+                        isExtracting || (sample.requiresActiveDraft && (!activeDraft || isOffline));
+                      return (
+                        <button
+                          key={sample.id}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => void handleSubmitTranscript(undefined, sample.transcript)}
+                          className="min-h-[44px] text-left px-3 py-2 rounded-xl border border-black/[0.08] bg-white hover:bg-[#F5F5F7] hover:border-teal-600/30 active:scale-[0.98] transition-all disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <div className="text-xs font-semibold text-slate-800 truncate">
+                            {sample.label}
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                            {sample.hint}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </m.div>
+              )}
+            </AnimatePresence>
           </div>
-        </section>
+        </div>
 
         {/* Right column: Active Draft Confirmation OR Centre Roster Reference */}
         <section aria-label="Visit confirmation and roster" className="lg:col-span-7 space-y-5">
@@ -679,7 +781,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
           )}
 
           {activeDraft ? (
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
+            <div className="bg-white border border-black/[0.06] squircle-card p-5 sm:p-6 space-y-5">
               {/* Draft Header */}
               <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-100">
                 <div>
@@ -970,7 +1072,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                   <span className="block text-xs font-medium text-slate-600 mb-1.5">
                     Age Group (उम्र वर्ग)
                   </span>
-                  <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-xl">
+                  <div className="grid grid-cols-4 gap-1 p-1 bg-[#F5F5F7] rounded-xl">
                     {AGE_GROUPS.map((ag) => (
                       <button
                         key={ag.value}
@@ -979,7 +1081,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                         aria-pressed={activeDraft.age_group === ag.value}
                         className={`min-h-[40px] px-2 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                           activeDraft.age_group === ag.value
-                            ? 'bg-white text-slate-900 shadow-xs'
+                            ? 'bg-teal-700 text-white shadow-xs font-semibold'
                             : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
@@ -994,7 +1096,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                   <span className="block text-xs font-medium text-slate-600 mb-1.5">
                     Ration Given (राशन)
                   </span>
-                  <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-xl">
+                  <div className="grid grid-cols-4 gap-1 p-1 bg-[#F5F5F7] rounded-xl">
                     {RATIONS.map((r) => (
                       <button
                         key={r.value}
@@ -1003,7 +1105,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                         aria-pressed={activeDraft.ration_given === r.value}
                         className={`min-h-[40px] px-2 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                           activeDraft.ration_given === r.value
-                            ? 'bg-teal-700 text-white shadow-xs'
+                            ? 'bg-teal-700 text-white shadow-xs font-semibold'
                             : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
@@ -1043,7 +1145,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
             </div>
           ) : (
             /* Idle State: Centre Child Roster Reference */
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+            <div className="bg-white border border-black/[0.06] squircle-card p-5 sm:p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
                 <div>
                   <h2 className="text-base font-semibold text-slate-900">

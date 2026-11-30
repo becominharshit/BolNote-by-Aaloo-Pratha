@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { formatTimeShort } from '../core/poshan';
 import type { QueuedVoiceNote } from '../core/types';
+import { formatFriendlySyncError } from '../utils/errorMessages';
 
 interface PendingSyncScreenProps {
   queue: QueuedVoiceNote[];
@@ -76,8 +77,8 @@ export const PendingSyncScreen: React.FC<PendingSyncScreenProps> = ({
       )}
 
       {queue.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-3">
-          <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto">
+        <div className="bg-white border border-black/[0.06] squircle-card p-10 text-center space-y-3">
+          <div className="w-12 h-12 rounded-2xl bg-[#F5F5F7] text-slate-500 flex items-center justify-center mx-auto">
             <Inbox className="w-6 h-6" aria-hidden="true" />
           </div>
           <h2 className="text-base font-semibold text-slate-900">No Pending Offline Notes</h2>
@@ -89,31 +90,45 @@ export const PendingSyncScreen: React.FC<PendingSyncScreenProps> = ({
             <button
               type="button"
               onClick={onGoToRecord}
-              className="min-h-[44px] px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition-colors cursor-pointer"
+              className="min-h-[44px] px-5 py-2 squircle-control bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition-colors cursor-pointer"
             >
               Back to Record
             </button>
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4" data-testid="pending-queue-list">
+        <div
+          className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start"
+          data-testid="pending-queue-list"
+        >
           {queue.map((item) => {
             const isSyncing = syncingIds.includes(item.id);
+            const friendlyError = item.errorMessage
+              ? formatFriendlySyncError(item.errorMessage)
+              : null;
             return (
               <article
                 key={item.id}
-                className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col justify-between gap-4"
+                className="bg-white border border-black/[0.06] squircle-card p-5 flex flex-col gap-4"
               >
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
                     <span className="font-mono tabular-nums">
                       {formatTimeShort(item.createdAt)} · {item.durationSec}s
                     </span>
-                    <span className="font-medium text-slate-700">
+                    <span
+                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                        isSyncing
+                          ? 'bg-teal-50 text-teal-800'
+                          : item.status === 'error'
+                            ? 'bg-amber-50 text-amber-800'
+                            : 'bg-[#F5F5F7] text-slate-700'
+                      }`}
+                    >
                       {isSyncing
                         ? 'Syncing...'
                         : item.status === 'error'
-                          ? 'Sync Failed'
+                          ? 'Needs Retry'
                           : item.audioDataUrl
                             ? 'Audio Clip · Offline'
                             : 'Voice Note · Offline'}
@@ -121,7 +136,7 @@ export const PendingSyncScreen: React.FC<PendingSyncScreenProps> = ({
                   </div>
 
                   {item.transcript && (
-                    <p className="text-sm font-medium text-slate-900 leading-relaxed bg-slate-50 border border-slate-100 rounded-xl p-3">
+                    <p className="text-sm font-medium text-slate-900 leading-relaxed bg-[#F5F5F7] border border-black/[0.05] rounded-xl p-3">
                       &ldquo;{item.transcript}&rdquo;
                     </p>
                   )}
@@ -135,32 +150,39 @@ export const PendingSyncScreen: React.FC<PendingSyncScreenProps> = ({
                     />
                   )}
 
-                  {item.errorMessage && (
-                    <div className="flex items-start gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5">
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                      <span>{item.errorMessage}</span>
+                  {friendlyError && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2 text-xs text-amber-950 bg-amber-50/90 border border-amber-200/90 rounded-xl p-3 leading-relaxed"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+                      <span>{friendlyError}</span>
                     </div>
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
-                  <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-black/[0.05]">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={isOffline || apiKeyConfigured === false || isSyncing}
                       onClick={() => void onSyncItem(item)}
                       aria-label={`Extract voice note from ${formatTimeShort(item.createdAt)} with AI`}
-                      className="min-h-[40px] px-3.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      className="min-h-[40px] px-4 py-1.5 rounded-full bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold shadow-xs inline-flex items-center gap-1.5 whitespace-nowrap active:scale-[0.98] disabled:bg-teal-100 disabled:text-teal-700/60 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
                     >
                       <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
-                      {isSyncing ? 'Extracting...' : 'Extract with AI'}
+                      {isSyncing
+                        ? 'Extracting...'
+                        : item.status === 'error'
+                          ? 'Retry AI'
+                          : 'Extract with AI'}
                     </button>
 
                     <button
                       type="button"
                       onClick={() => onFillManually(item)}
                       aria-label={`Fill draft manually for note from ${formatTimeShort(item.createdAt)}`}
-                      className="min-h-[40px] px-3.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+                      className="min-h-[40px] px-3.5 py-1.5 rounded-full bg-white hover:bg-slate-50 border border-black/[0.1] text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap active:scale-[0.98] transition-all cursor-pointer"
                     >
                       <PenLine className="w-3.5 h-3.5" aria-hidden="true" />
                       Fill Manually
@@ -171,7 +193,7 @@ export const PendingSyncScreen: React.FC<PendingSyncScreenProps> = ({
                     type="button"
                     onClick={() => onDeleteItem(item.id)}
                     aria-label={`Delete queued note from ${formatTimeShort(item.createdAt)}`}
-                    className="min-h-[40px] min-w-[40px] rounded-lg text-slate-400 hover:text-red-700 hover:bg-red-50 flex items-center justify-center transition-colors cursor-pointer"
+                    className="min-h-[40px] min-w-[40px] rounded-full text-slate-400 hover:text-red-700 hover:bg-red-50 flex items-center justify-center transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-4 h-4" aria-hidden="true" />
                   </button>

@@ -43,6 +43,10 @@
 }
 
 @layer base {
+  :root {
+    --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
   html {
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
@@ -50,12 +54,23 @@
 
   h1, h2, h3, h4 {
     font-family: var(--font-display);
+    letter-spacing: -0.02em;
     text-wrap: balance;
   }
 
   button, a, input, select, textarea {
     outline-color: #0F766E;
   }
+}
+
+.squircle-card {
+  border-radius: 20px;
+  corner-shape: squircle;
+}
+
+.squircle-control {
+  border-radius: 12px;
+  corner-shape: squircle;
 }
 
 .tabular-nums {
@@ -76,8 +91,40 @@
   transform-origin: center;
 }
 
+@keyframes micPulseRing {
+  0% {
+    transform: scale(1);
+    opacity: 0.45;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+.animate-mic-pulse {
+  animation: micPulseRing 1.6s var(--ease-out-expo) infinite;
+}
+
+@keyframes micBreathe {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.32;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 0.14;
+  }
+}
+
+.animate-mic-breathe {
+  animation: micBreathe 1.4s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-voice-wave {
+  .animate-voice-wave,
+  .animate-mic-pulse,
+  .animate-mic-breathe {
     animation: none;
   }
 }
