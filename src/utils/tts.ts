@@ -1,40 +1,57 @@
+import type { SupportedLangCode } from '../core/types';
+
 export function isSpeechSynthesisSupported(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
+}
+
+export function speakReadback(
+  text: string,
+  options?: {
+    lang?: SupportedLangCode;
+    onStart?: () => void;
+    onEnd?: () => void;
+  }
+): boolean {
+  if (!isSpeechSynthesisSupported() || !text.trim()) {
+    return false;
+  }
+
+  const lang: SupportedLangCode = options?.lang ?? 'hi-IN';
+  const langPrefix = lang.split('-')[0].toLowerCase();
+
+  try {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = lang;
+    utterance.rate = 0.94;
+    utterance.pitch = 1.0;
+
+    const voices = window.speechSynthesis.getVoices();
+    const matchedVoice =
+      voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase()) ??
+      voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix)) ??
+      voices.find((v) => v.lang.toLowerCase().includes('-in'));
+    if (matchedVoice) {
+      utterance.voice = matchedVoice;
+    }
+
+    utterance.onstart = () => options?.onStart?.();
+    utterance.onend = () => options?.onEnd?.();
+    utterance.onerror = () => options?.onEnd?.();
+
+    window.speechSynthesis.speak(utterance);
+    return true;
+  } catch {
+    options?.onEnd?.();
+    return false;
+  }
 }
 
 export function speakHindi(
   text: string,
   callbacks?: { onStart?: () => void; onEnd?: () => void }
 ): boolean {
-  if (!isSpeechSynthesisSupported() || !text.trim()) {
-    return false;
-  }
-
-  try {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'hi-IN';
-    utterance.rate = 0.94;
-    utterance.pitch = 1.0;
-
-    const voices = window.speechSynthesis.getVoices();
-    const hindiVoice =
-      voices.find((v) => v.lang.toLowerCase().startsWith('hi')) ??
-      voices.find((v) => v.lang.toLowerCase().includes('in'));
-    if (hindiVoice) {
-      utterance.voice = hindiVoice;
-    }
-
-    utterance.onstart = () => callbacks?.onStart?.();
-    utterance.onend = () => callbacks?.onEnd?.();
-    utterance.onerror = () => callbacks?.onEnd?.();
-
-    window.speechSynthesis.speak(utterance);
-    return true;
-  } catch {
-    callbacks?.onEnd?.();
-    return false;
-  }
+  return speakReadback(text, { lang: 'hi-IN', ...callbacks });
 }
 
 export function stopSpeaking(): void {

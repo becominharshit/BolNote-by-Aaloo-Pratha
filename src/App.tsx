@@ -15,26 +15,30 @@ import {
   evaluateWhoGuardrails,
 } from './core/guardrails';
 import { formatPoshanCsv } from './core/poshan';
-import type {
-  ActiveScreen,
-  AiToolResult,
-  ChildVisit,
-  ChildVisitDraft,
-  GuardrailIssue,
-  QueuedVoiceNote,
-  RosterChild,
+import {
+  SUPPORTED_LANGUAGES,
+  type ActiveScreen,
+  type AiToolResult,
+  type ChildVisit,
+  type ChildVisitDraft,
+  type GuardrailIssue,
+  type QueuedVoiceNote,
+  type RosterChild,
+  type SupportedLangCode,
 } from './core/types';
 import {
   extractBase64FromDataUrl,
+  loadLanguage,
   loadOfflineMode,
   loadOfflineQueue,
   loadRoster,
   loadVisits,
+  saveLanguage,
   saveOfflineMode,
   saveOfflineQueue,
   saveVisits,
 } from './utils/storage';
-import { speakHindi } from './utils/tts';
+import { speakReadback, stopSpeaking } from './utils/tts';
 
 function createId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -43,6 +47,7 @@ function createId(prefix: string): string {
 export default function App() {
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('record');
   const [isOffline, setIsOffline] = useState<boolean>(() => loadOfflineMode());
+  const [selectedLang, setSelectedLang] = useState<SupportedLangCode>(() => loadLanguage());
   const [apiKeyConfigured, setApiKeyConfigured] = useState<boolean | null>(null);
   const [visits, setVisits] = useState<ChildVisit[]>(() => loadVisits());
   const [queue, setQueue] = useState<QueuedVoiceNote[]>(() => loadOfflineQueue());
@@ -56,6 +61,7 @@ export default function App() {
   } | null>(null);
   const [extractionError, setExtractionError] = useState<string | null>(null);
   const [isExtracting, setIsExtracting] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [syncingIds, setSyncingIds] = useState<string[]>([]);
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
 
@@ -89,6 +95,54 @@ export default function App() {
   }, [isOffline]);
 
   useEffect(() => {
+    saveLanguage(selectedLang);
+  }, [selectedLang]);
+
+  const handleToggleOffline = useCallback((offline: boolean) => {
+    setIsOffline(offline);
+    if (offline) {
+      setExtractionError(null);
+    }
+  }, []);
+
+  const handleStopSpeaking = useCallback(() => {
+    stopSpeaking();
+    setIsSpeaking(false);
+  }, []);
+
+  const triggerAutoReadback = useCallback(
+    (text: string) => {
+      speakReadback(text, {
+        lang: selectedLang,
+        onStart: () => setIsSpeaking(true),
+        onEnd: () => setIsSpeaking(false),
+      });
+    },
+    [selectedLang]
+  );
+
+  const handleToggleSpeak = useCallback(
+    (text: string) => {
+      if (isSpeaking) {
+        stopSpeaking();
+        setIsSpeaking(false);
+        return;
+      }
+      const started = speakReadback(text, {
+        lang: selectedLang,
+        onStart: () => setIsSpeaking(true),
+        onEnd: () => setIsSpeaking(false),
+      });
+      if (started) {
+        setIsSpeaking(true);
+      } else {
+        setIsSpeaking(false);
+      }
+    },
+    [isSpeaking, selectedLang]
+  );
+
+  useEffect(() => {
     if (!savedBanner) return;
     const t = window.setTimeout(() => setSavedBanner(null), 3500);
     return () => window.clearTimeout(t);
@@ -117,6 +171,7 @@ export default function App() {
           audioBase64,
           mimeType,
           transcript: payload.transcript,
+          language: selectedLang,
           roster,
           activeDraft: payload.draftContext ?? null,
         }),
@@ -124,14 +179,14 @@ export default function App() {
 
       const data = await res.json();
       if (!res.ok) {
-        if (data?.code === 'GEMINI_API_KEY_NOT_SET') {
+        if (data?.status === 'key_not_set' || data?.code === 'GEMINI_API_KEY_NOT_SET') {
           setApiKeyConfigured(false);
         }
         throw new Error(data?.message || data?.error || 'Extraction request failed');
       }
       return data as AiToolResult;
     },
-    [roster]
+    [roster, selectedLang]
   );
 
   const applyAiResultToWorkspace = useCallback(
@@ -152,12 +207,13 @@ export default function App() {
           readback_hindi: result.args.readback_hindi,
           transcript: meta?.transcript,
           sourceQueueId: meta?.sourceQueueId,
+          entryMode: 'voice',
           recordedAt: new Date().toISOString(),
         };
         setActiveDraft(draft);
         setActiveGuardrails(result.guardrails);
         setClarificationPrompt(null);
-        speakHindi(draft.readback_hindi);
+        triggerAutoReadback(draft.readback_hindi);
         return;
       }
 
@@ -175,7 +231,7 @@ export default function App() {
               : null);
           if (next) {
             setActiveGuardrails(evaluateWhoGuardrails(next, roster));
-            speakHindi(next.readback_hindi);
+            triggerAutoReadback(next.readback_hindi);
           }
           return next;
         });
@@ -184,9 +240,9 @@ export default function App() {
       }
 
       setClarificationPrompt(result.args);
-      speakHindi(result.args.prompt_hindi);
+      triggerAutoReadback(result.args.prompt_hindi);
     },
-    [roster]
+    [roster, triggerAutoReadback]
   );
 
   const handleProcessVoiceInput = async (payload: {
@@ -263,6 +319,8 @@ export default function App() {
       readback_hindi: '',
       transcript: prefill?.transcript,
       sourceQueueId: prefill?.sourceQueueId,
+      entryMode: 'manual',
+      sourceAudioDataUrl: prefill?.sourceAudioDataUrl,
       recordedAt: new Date().toISOString(),
     };
     base.readback_hindi = buildHindiReadback(base);
@@ -312,6 +370,7 @@ export default function App() {
   const handleFillManuallyFromQueue = (item: QueuedVoiceNote) => {
     handleStartManualDraft({
       transcript: item.transcript,
+      sourceAudioDataUrl: item.audioDataUrl,
       sourceQueueId: item.id,
       ration_given: 'UNKNOWN',
     });
@@ -385,8 +444,33 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Single primary action */}
-          <div className="shrink-0">
+          {/* Zone 3: Language Switcher & Primary Action */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div
+              className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-xl"
+              role="group"
+              aria-label="Voice and readback language"
+              data-testid="language-switcher"
+            >
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <button
+                  key={lang.code}
+                  type="button"
+                  onClick={() => setSelectedLang(lang.code)}
+                  aria-pressed={selectedLang === lang.code}
+                  aria-label={`${lang.englishLabel} (${lang.nativeLabel})`}
+                  data-lang={lang.code}
+                  className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    selectedLang === lang.code
+                      ? 'bg-white text-teal-800 shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {lang.nativeLabel}
+                </button>
+              ))}
+            </div>
+
             <button
               type="button"
               onClick={handleExportCsv}
@@ -401,19 +485,44 @@ export default function App() {
       </header>
 
       {/* Mobile Compact Sticky Top Bar (56px) */}
-      <header className="md:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 h-14 px-4 flex items-center justify-between gap-4">
+      <header className="md:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 h-14 px-3 flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => setActiveScreen('record')}
-          className="text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+          className="text-base font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
         >
           BolNote
         </button>
 
+        <div
+          className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-lg overflow-x-auto"
+          role="group"
+          aria-label="Voice and readback language"
+          data-testid="mobile-language-switcher"
+        >
+          {SUPPORTED_LANGUAGES.map((lang) => (
+            <button
+              key={lang.code}
+              type="button"
+              onClick={() => setSelectedLang(lang.code)}
+              aria-pressed={selectedLang === lang.code}
+              aria-label={`${lang.englishLabel} (${lang.nativeLabel})`}
+              data-lang={lang.code}
+              className={`min-h-[30px] px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                selectedLang === lang.code
+                  ? 'bg-white text-teal-800 shadow-xs font-semibold'
+                  : 'text-slate-600'
+              }`}
+            >
+              {lang.nativeLabel}
+            </button>
+          ))}
+        </div>
+
         <button
           type="button"
           onClick={() => setActiveScreen('summary')}
-          className="min-h-[40px] px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+          className="min-h-[36px] px-2.5 py-1 text-xs font-semibold text-teal-800 hover:bg-teal-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
         >
           Aaj: {visits.length}
         </button>
@@ -442,7 +551,7 @@ export default function App() {
             {!isOffline && (
               <button
                 type="button"
-                onClick={() => setIsOffline(true)}
+                onClick={() => handleToggleOffline(true)}
                 className="min-h-[36px] px-3 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold hover:bg-amber-100/60 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Use Offline Mode
@@ -451,27 +560,14 @@ export default function App() {
           </div>
         )}
 
-        {/* Confirmation feedback banner */}
-        {savedBanner && (
-          <div
-            role="status"
-            className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-teal-50 border border-teal-200 text-xs sm:text-sm font-medium text-teal-950"
-          >
-            <span>{savedBanner}</span>
-            <button
-              type="button"
-              onClick={() => setActiveScreen('summary')}
-              className="text-xs font-semibold text-teal-800 underline underline-offset-2 whitespace-nowrap cursor-pointer"
-            >
-              View Aaj ki List
-            </button>
-          </div>
-        )}
-
         {activeScreen === 'record' && (
           <RecordConfirmScreen
             isOffline={isOffline}
-            onToggleOffline={setIsOffline}
+            onToggleOffline={handleToggleOffline}
+            selectedLang={selectedLang}
+            isSpeaking={isSpeaking}
+            onToggleSpeak={handleToggleSpeak}
+            onStopSpeaking={handleStopSpeaking}
             apiKeyConfigured={apiKeyConfigured}
             roster={roster}
             activeDraft={activeDraft}
@@ -487,6 +583,7 @@ export default function App() {
             }}
             onConfirmDraft={handleConfirmDraft}
             onDiscardDraft={() => {
+              handleStopSpeaking();
               setActiveDraft(null);
               setActiveGuardrails([]);
               setClarificationPrompt(null);
@@ -519,6 +616,24 @@ export default function App() {
           />
         )}
       </main>
+
+      {/* Floating Save Confirmation Toast (prevents layout shift) */}
+      {savedBanner && (
+        <div
+          role="status"
+          data-testid="saved-toast"
+          className="fixed bottom-20 md:bottom-6 right-4 left-4 md:left-auto md:max-w-md z-50 flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-teal-50 border border-teal-200 text-xs sm:text-sm font-medium text-teal-950 shadow-lg shadow-slate-900/10"
+        >
+          <span>{savedBanner}</span>
+          <button
+            type="button"
+            onClick={() => setActiveScreen('summary')}
+            className="text-xs font-semibold text-teal-800 underline underline-offset-2 whitespace-nowrap cursor-pointer"
+          >
+            View Aaj ki List
+          </button>
+        </div>
+      )}
 
       {/* Mobile Fixed Bottom Tab Bar (64px height; 56px + 64px = 120px <= 15% of 844px) */}
       <nav

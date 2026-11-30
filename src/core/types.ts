@@ -28,6 +28,23 @@ export interface GuardrailIssue {
   candidate_mothers?: string[];
 }
 
+export type ExtractionSource = 'gemini' | 'local_fallback';
+
+export type SupportedLangCode = 'hi-IN' | 'mr-IN' | 'ta-IN' | 'or-IN';
+
+export interface LanguageOption {
+  code: SupportedLangCode;
+  nativeLabel: string;
+  englishLabel: string;
+}
+
+export const SUPPORTED_LANGUAGES: readonly LanguageOption[] = [
+  { code: 'hi-IN', nativeLabel: 'हिंदी', englishLabel: 'Hindi' },
+  { code: 'mr-IN', nativeLabel: 'मराठी', englishLabel: 'Marathi' },
+  { code: 'ta-IN', nativeLabel: 'தமிழ்', englishLabel: 'Tamil' },
+  { code: 'or-IN', nativeLabel: 'ଓଡ଼ିଆ', englishLabel: 'Odia' },
+] as const;
+
 export interface ChildVisitDraft {
   id: string;
   child_name: string;
@@ -40,6 +57,8 @@ export interface ChildVisitDraft {
   readback_hindi: string;
   transcript?: string;
   sourceQueueId?: string;
+  entryMode?: 'voice' | 'manual';
+  sourceAudioDataUrl?: string;
   recordedAt: string;
 }
 
@@ -86,17 +105,23 @@ export type AiToolResult =
       tool: 'log_child_visit';
       args: LogChildVisitToolArgs;
       guardrails: GuardrailIssue[];
+      extractionSource?: ExtractionSource;
+      modelUsed?: string;
     }
   | {
       tool: 'patch_visit_field';
       args: PatchVisitFieldToolArgs;
       patchedDraft?: ChildVisitDraft;
       guardrails: GuardrailIssue[];
+      extractionSource?: ExtractionSource;
+      modelUsed?: string;
     }
   | {
       tool: 'ask_clarification';
       args: AskClarificationToolArgs;
       guardrails: [];
+      extractionSource?: ExtractionSource;
+      modelUsed?: string;
     };
 
 export type ActiveScreen = 'record' | 'pending' | 'summary';

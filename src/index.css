@@ -1,8 +1,20 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "BolNote Devanagari Fallback";
+  src:
+    local("Nirmala UI"),
+    local("Kohinoor Devanagari"),
+    local("Mangal"),
+    local("Devanagari Sangam MN"),
+    local("Lohit Devanagari");
+  font-display: swap;
+  unicode-range: U+0900-097F, U+1CD0-1CFF, U+200C-200D, U+25CC;
+}
+
 @theme {
-  --font-display: "Plus Jakarta Sans", "Noto Sans Devanagari", system-ui, sans-serif;
-  --font-sans: "DM Sans", "Noto Sans Devanagari", system-ui, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Noto Sans Devanagari", "BolNote Devanagari Fallback", "Nirmala UI", "Kohinoor Devanagari", "Mangal", "Noto Sans Tamil", "Noto Sans Oriya", system-ui, sans-serif;
+  --font-sans: "DM Sans", "Noto Sans Devanagari", "BolNote Devanagari Fallback", "Nirmala UI", "Kohinoor Devanagari", "Mangal", "Noto Sans Tamil", "Noto Sans Oriya", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 

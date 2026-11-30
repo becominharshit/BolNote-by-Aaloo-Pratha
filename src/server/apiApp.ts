@@ -2,9 +2,12 @@ import express from 'express';
 import {
   BOLNOTE_MODEL,
   extractChildVisitWithGemini,
+  getZeroKeyHttpResponse,
+  isAuthGeminiError,
   isGeminiKeyConfigured,
+  ZeroKeyStartupError,
 } from './bolnoteAiCore.js';
-import type { ChildVisitDraft, RosterChild } from '../core/types.js';
+import type { ChildVisitDraft, RosterChild, SupportedLangCode } from '../core/types.js';
 
 export function createApiApp(): express.Express {
   const app = express();
@@ -22,11 +25,8 @@ export function createApiApp(): express.Express {
 
   app.post('/api/extract', async (req, res) => {
     if (!isGeminiKeyConfigured()) {
-      res.status(503).json({
-        code: 'GEMINI_API_KEY_NOT_SET',
-        error: 'GEMINI_API_KEY not set',
-        message: 'GEMINI_API_KEY not set. Recordings can still be saved to the Offline Pending Sync queue.',
-      });
+      const zeroKey = getZeroKeyHttpResponse();
+      res.status(zeroKey.statusCode).json(zeroKey.body);
       return;
     }
 
@@ -34,6 +34,7 @@ export function createApiApp(): express.Express {
       audioBase64?: unknown;
       mimeType?: unknown;
       transcript?: unknown;
+      language?: unknown;
       roster?: unknown;
       activeDraft?: unknown;
     };
@@ -41,6 +42,13 @@ export function createApiApp(): express.Express {
     const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64 : undefined;
     const mimeType = typeof body.mimeType === 'string' ? body.mimeType : undefined;
     const transcript = typeof body.transcript === 'string' ? body.transcript : undefined;
+    const language =
+      body.language === 'hi-IN' ||
+      body.language === 'mr-IN' ||
+      body.language === 'ta-IN' ||
+      body.language === 'or-IN'
+        ? (body.language as SupportedLangCode)
+        : undefined;
     const roster = Array.isArray(body.roster) ? (body.roster as RosterChild[]) : [];
     const activeDraft =
       body.activeDraft && typeof body.activeDraft === 'object'
@@ -60,14 +68,20 @@ export function createApiApp(): express.Express {
         audioBase64,
         mimeType,
         transcript,
+        language,
         roster,
         activeDraft,
       });
       res.json(result);
     } catch (err: unknown) {
+      if (err instanceof ZeroKeyStartupError) {
+        res.status(err.httpStatus).json(err.payload);
+        return;
+      }
+
       const rawMessage = err instanceof Error ? err.message : 'Failed to extract voice note';
       console.error('[BolNote /api/extract]', rawMessage);
-      if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED')) {
+      if (isAuthGeminiError(err)) {
         res.status(401).json({
           code: 'API_KEY_INVALID',
           error: 'Gemini API key is invalid or unauthorized. Please verify GEMINI_API_KEY in your environment variables.',

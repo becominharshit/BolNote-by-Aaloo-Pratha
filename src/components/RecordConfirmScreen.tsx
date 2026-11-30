@@ -5,7 +5,9 @@ import {
   CheckCircle2,
   Mic,
   MicOff,
+  Pause,
   PenLine,
+  Play,
   Send,
   Square,
   Trash2,
@@ -27,13 +29,27 @@ import type {
   GuardrailIssue,
   RationType,
   RosterChild,
+  SupportedLangCode,
 } from '../core/types';
 import { blobToDataUrl } from '../utils/storage';
-import { speakHindi, stopSpeaking } from '../utils/tts';
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript?: string }>> }) => void) | null;
+  onerror: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
 
 interface RecordConfirmScreenProps {
   isOffline: boolean;
   onToggleOffline: (offline: boolean) => void;
+  selectedLang: SupportedLangCode;
+  isSpeaking: boolean;
+  onToggleSpeak: (text: string) => void;
+  onStopSpeaking: () => void;
   apiKeyConfigured: boolean | null;
   roster: RosterChild[];
   activeDraft: ChildVisitDraft | null;
@@ -77,6 +93,10 @@ const RATIONS: { value: RationType; label: string }[] = [
 export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   isOffline,
   onToggleOffline,
+  selectedLang,
+  isSpeaking,
+  onToggleSpeak,
+  onStopSpeaking,
   apiKeyConfigured,
   roster,
   activeDraft,
@@ -96,7 +116,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   const [recordingSec, setRecordingSec] = useState(0);
   const [micError, setMicError] = useState<string | null>(null);
   const [transcriptInput, setTranscriptInput] = useState('');
-  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isPlayingRefAudio, setIsPlayingRefAudio] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [lastFailedInput, setLastFailedInput] = useState<{
     audioDataUrl?: string;
@@ -107,6 +127,9 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   const [queueToast, setQueueToast] = useState<string | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
+  const recognizedTranscriptRef = useRef<string>('');
+  const refAudioRef = useRef<HTMLAudioElement | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const startTimeRef = useRef<number>(0);
@@ -114,9 +137,28 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   useEffect(() => {
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
-      stopSpeaking();
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // Ignore stop errors on unmount
+      }
+      onStopSpeaking();
     };
-  }, []);
+  }, [onStopSpeaking]);
+
+  useEffect(() => {
+    if (isOffline) {
+      setLastFailedInput(null);
+    }
+  }, [isOffline]);
+
+  useEffect(() => {
+    setIsPlayingRefAudio(false);
+    if (refAudioRef.current) {
+      refAudioRef.current.pause();
+      refAudioRef.current.currentTime = 0;
+    }
+  }, [activeDraft?.id]);
 
   useEffect(() => {
     if (!queueToast) return;
@@ -132,24 +174,32 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
   const duplicateIssue = liveGuardrails.find((g) => g.code === 'DUPLICATE_CHILD_NAME');
 
   const handleSpeakReadback = (text: string) => {
-    if (isSpeaking) {
-      stopSpeaking();
-      setIsSpeaking(false);
+    onToggleSpeak(text);
+  };
+
+  const handleToggleRefAudio = () => {
+    const audioEl = refAudioRef.current;
+    if (!audioEl) return;
+    if (isPlayingRefAudio) {
+      audioEl.pause();
+      setIsPlayingRefAudio(false);
       return;
     }
-    const started = speakHindi(text, {
-      onStart: () => setIsSpeaking(true),
-      onEnd: () => setIsSpeaking(false),
-    });
-    if (!started) {
-      setIsSpeaking(false);
-    }
+    void audioEl
+      .play()
+      .then(() => setIsPlayingRefAudio(true))
+      .catch(() => setIsPlayingRefAudio(false));
   };
 
   const stopRecording = () => {
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+    try {
+      speechRecRef.current?.stop();
+    } catch {
+      // Ignore speech recognition stop errors
     }
     const recorder = mediaRecorderRef.current;
     if (recorder && recorder.state !== 'inactive') {
@@ -160,6 +210,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
 
   const startRecording = async () => {
     setMicError(null);
+    recognizedTranscriptRef.current = '';
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setMicError(
         'Microphone API is unavailable in this browser. Use the voice transcript box below.'
@@ -184,6 +235,43 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
       startTimeRef.current = Date.now();
       setRecordingSec(0);
 
+      const SpeechRecognitionCtor =
+        (
+          window as unknown as {
+            SpeechRecognition?: new () => SpeechRecognitionLike;
+            webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+          }
+        ).SpeechRecognition ??
+        (
+          window as unknown as {
+            webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+          }
+        ).webkitSpeechRecognition;
+
+      if (SpeechRecognitionCtor) {
+        try {
+          const recognition = new SpeechRecognitionCtor();
+          recognition.lang = selectedLang;
+          recognition.continuous = true;
+          recognition.interimResults = false;
+          recognition.onresult = (ev) => {
+            const parts: string[] = [];
+            for (let i = 0; i < ev.results.length; i++) {
+              const phrase = ev.results[i]?.[0]?.transcript?.trim();
+              if (phrase) parts.push(phrase);
+            }
+            recognizedTranscriptRef.current = parts.join(' ').trim();
+          };
+          recognition.onerror = () => {
+            // Audio blob remains primary source if SpeechRecognition errors
+          };
+          speechRecRef.current = recognition;
+          recognition.start();
+        } catch {
+          speechRecRef.current = null;
+        }
+      }
+
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunksRef.current.push(ev.data);
       };
@@ -197,7 +285,13 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
 
         try {
           const audioDataUrl = await blobToDataUrl(blob);
-          const payload = { audioDataUrl, mimeType, durationSec };
+          const speechTranscript = recognizedTranscriptRef.current.trim();
+          const payload = {
+            audioDataUrl,
+            mimeType,
+            durationSec,
+            ...(speechTranscript ? { transcript: speechTranscript } : {}),
+          };
           if (isOffline) {
             onQueueCurrentInput(payload);
             setQueueToast('Offline clip saved to Pending Sync queue.');
@@ -267,8 +361,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
       return;
     }
     setValidationError(null);
-    stopSpeaking();
-    setIsSpeaking(false);
+    onStopSpeaking();
     onConfirmDraft(activeDraft, liveGuardrails);
   };
 
@@ -330,6 +423,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
         {/* Left column: Voice Capture Studio */}
         <section
           aria-label="Voice recorder"
+          data-speech-lang={selectedLang}
           className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5"
         >
           <div className="flex items-center justify-between gap-2">
@@ -355,6 +449,7 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
               type="button"
               onClick={handleToggleMic}
               disabled={isExtracting}
+              data-speech-lang={selectedLang}
               aria-label={
                 isRecording
                   ? 'Stop voice recording'
@@ -427,16 +522,6 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
             >
               <MicOff className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
               <span>{micError}</span>
-            </div>
-          )}
-
-          {queueToast && (
-            <div
-              role="status"
-              className="flex items-center gap-2 p-3 rounded-xl bg-teal-50 border border-teal-200 text-xs font-medium text-teal-900"
-            >
-              <CheckCircle2 className="w-4 h-4 shrink-0 text-teal-700" aria-hidden="true" />
-              <span>{queueToast}</span>
             </div>
           )}
 
@@ -560,11 +645,25 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                 <button
                   type="button"
                   onClick={() => handleSpeakReadback(clarificationPrompt.prompt_hindi)}
-                  aria-label="Play clarification prompt in Hindi"
-                  className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-white border border-amber-300 text-amber-900 hover:bg-amber-100/60 inline-flex items-center justify-center gap-1.5 text-xs font-medium shrink-0 cursor-pointer"
+                  aria-label={isSpeaking ? 'Stop clarification prompt' : 'Play clarification prompt in selected language'}
+                  aria-pressed={isSpeaking}
+                  className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border inline-flex items-center justify-center gap-1.5 text-xs font-medium shrink-0 cursor-pointer transition-colors ${
+                    isSpeaking
+                      ? 'bg-amber-800 border-amber-900 text-white ring-2 ring-amber-400/60'
+                      : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-100/60'
+                  }`}
                 >
-                  <Volume2 className="w-4 h-4" aria-hidden="true" />
-                  सुनें
+                  {isSpeaking ? (
+                    <>
+                      <VolumeX className="w-4 h-4" aria-hidden="true" />
+                      Speaking... (बोल रहा है)
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-4 h-4" aria-hidden="true" />
+                      सुनें
+                    </>
+                  )}
                 </button>
               </div>
               <div className="flex items-center gap-3">
@@ -587,12 +686,20 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                   <h2 className="text-lg font-bold text-slate-900">
                     {activeDraft.child_name || 'New Child Visit Draft'}
                   </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Draft Record · Confidence{' '}
-                    <span className="font-mono tabular-nums font-medium text-slate-700">
-                      {Math.round(activeDraft.confidence * 100)}%
-                    </span>
-                    {activeDraft.transcript ? ' · Voice Extracted' : ' · Manual / Audio'}
+                  <p className="text-xs text-slate-500 mt-0.5" data-testid="draft-source-badge">
+                    {activeDraft.entryMode === 'manual' ? (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-semibold">
+                        Manual Entry
+                      </span>
+                    ) : (
+                      <>
+                        Draft Record · Confidence{' '}
+                        <span className="font-mono tabular-nums font-medium text-slate-700">
+                          {Math.round(activeDraft.confidence * 100)}%
+                        </span>
+                        {activeDraft.transcript ? ' · Voice Extracted' : ' · Audio Extracted'}
+                      </>
+                    )}
                   </p>
                 </div>
 
@@ -607,6 +714,54 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                 </button>
               </div>
 
+              {/* Queued Note Reference Banner for Fill Manually */}
+              {activeDraft.entryMode === 'manual' &&
+                (activeDraft.transcript || activeDraft.sourceAudioDataUrl) && (
+                  <div
+                    data-testid="manual-source-reference"
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-700">
+                        Queued Note Reference
+                      </span>
+                      {activeDraft.sourceAudioDataUrl && (
+                        <button
+                          type="button"
+                          onClick={handleToggleRefAudio}
+                          className="min-h-[36px] px-3 py-1 rounded-lg bg-white border border-slate-300 text-slate-800 hover:bg-slate-100 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {isPlayingRefAudio ? (
+                            <>
+                              <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                              Pause Queued Audio
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                              Play Queued Audio
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                    {activeDraft.transcript && (
+                      <p className="text-sm font-medium text-slate-800 leading-relaxed">
+                        &ldquo;{activeDraft.transcript}&rdquo;
+                      </p>
+                    )}
+                    {activeDraft.sourceAudioDataUrl && (
+                      <audio
+                        ref={refAudioRef}
+                        src={activeDraft.sourceAudioDataUrl}
+                        onEnded={() => setIsPlayingRefAudio(false)}
+                        onPause={() => setIsPlayingRefAudio(false)}
+                        className="sr-only"
+                      />
+                    )}
+                  </div>
+                )}
+
               {/* Hindi TTS Readback Box */}
               <div className="p-4 rounded-xl bg-teal-50/70 border border-teal-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-1">
@@ -617,14 +772,32 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
                 </div>
                 <button
                   type="button"
+                  data-testid="listen-readback-btn"
+                  data-speaking={isSpeaking ? 'true' : 'false'}
+                  aria-pressed={isSpeaking}
                   onClick={() => handleSpeakReadback(activeDraft.readback_hindi)}
-                  aria-label={isSpeaking ? 'Stop Hindi readback' : 'Play Hindi readback'}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                  aria-label={isSpeaking ? 'Stop audio readback' : 'Play audio readback'}
+                  className={`min-h-[44px] px-4 py-2 rounded-xl text-white text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-all cursor-pointer ${
+                    isSpeaking
+                      ? 'bg-teal-900 ring-2 ring-teal-400/70 shadow-sm'
+                      : 'bg-teal-700 hover:bg-teal-800'
+                  }`}
                 >
                   {isSpeaking ? (
                     <>
+                      <span className="flex items-center gap-0.5 h-3.5" aria-hidden="true">
+                        <span className="w-0.5 h-3 bg-teal-200 rounded-full animate-voice-wave" />
+                        <span
+                          className="w-0.5 h-3.5 bg-white rounded-full animate-voice-wave"
+                          style={{ animationDelay: '120ms' }}
+                        />
+                        <span
+                          className="w-0.5 h-2.5 bg-teal-200 rounded-full animate-voice-wave"
+                          style={{ animationDelay: '220ms' }}
+                        />
+                      </span>
                       <VolumeX className="w-4 h-4" aria-hidden="true" />
-                      Stop Audio
+                      Speaking... (बोल रहा है)
                     </>
                   ) : (
                     <>
@@ -919,6 +1092,18 @@ export const RecordConfirmScreen: React.FC<RecordConfirmScreenProps> = ({
           )}
         </section>
       </div>
+
+      {/* Floating Offline Queue Toast (prevents layout shift) */}
+      {queueToast && (
+        <div
+          role="status"
+          data-testid="queue-toast"
+          className="fixed bottom-20 md:bottom-6 right-4 left-4 md:left-auto md:max-w-md z-50 flex items-center gap-2 px-4 py-3 rounded-xl bg-teal-50 border border-teal-200 text-xs sm:text-sm font-medium text-teal-900 shadow-lg shadow-slate-900/10"
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0 text-teal-700" aria-hidden="true" />
+          <span>{queueToast}</span>
+        </div>
+      )}
     </div>
   );
 };

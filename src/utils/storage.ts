@@ -1,4 +1,4 @@
-import type { ChildVisit, QueuedVoiceNote, RosterChild } from '../core/types';
+import type { ChildVisit, QueuedVoiceNote, RosterChild, SupportedLangCode } from '../core/types';
 import { SEED_OFFLINE_QUEUE, SEED_ROSTER, SEED_VISITS } from '../core/seedData';
 
 const KEYS = {
@@ -6,6 +6,7 @@ const KEYS = {
   QUEUE: 'bolnote_offline_queue_v1',
   ROSTER: 'bolnote_roster_v1',
   OFFLINE_MODE: 'bolnote_offline_mode_v1',
+  LANGUAGE: 'bolnote_lang_v1',
 };
 
 function safeReadJson<T>(key: string, fallback: T): T {
@@ -52,6 +53,17 @@ export function loadOfflineMode(): boolean {
 
 export function saveOfflineMode(isOffline: boolean): void {
   safeWriteJson(KEYS.OFFLINE_MODE, isOffline);
+}
+
+const VALID_LANGS: SupportedLangCode[] = ['hi-IN', 'mr-IN', 'ta-IN', 'or-IN'];
+
+export function loadLanguage(): SupportedLangCode {
+  const saved = safeReadJson<string>(KEYS.LANGUAGE, 'hi-IN');
+  return VALID_LANGS.includes(saved as SupportedLangCode) ? (saved as SupportedLangCode) : 'hi-IN';
+}
+
+export function saveLanguage(lang: SupportedLangCode): void {
+  safeWriteJson(KEYS.LANGUAGE, lang);
 }
 
 export function extractBase64FromDataUrl(dataUrl: string): {
