@@ -1,0 +1,6 @@
+{
+  "name": "BolNote",
+  "description": "Offline-first, mobile-first voice notebook for Indian Anganwadi workers and ASHAs to log child growth and ration visits for Poshan Tracker.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
