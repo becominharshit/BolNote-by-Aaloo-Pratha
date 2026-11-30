@@ -35,7 +35,7 @@ import {
   type SpeechLocale,
   type SupportedLanguageId,
 } from './core/types';
-import { formatFriendlySyncError } from './utils/errorMessages';
+import { formatFriendlySyncError, readApiResponse } from './utils/errorMessages';
 import {
   compressImageFileToDataUrl,
   extractBase64FromDataUrl,
@@ -52,6 +52,14 @@ import {
   saveVisits,
 } from './utils/storage';
 import { speakReadback, stopSpeaking } from './utils/tts';
+
+/**
+ * Client-side ceiling for /api/extract and /api/extract-image. The server's worst case is
+ * about 17 s (Groq Whisper 3 s + 14 s Gemini media budget, then local fallback), so 20 s
+ * leaves headroom for upload on slow mobile networks. Vercel maxDuration is 30 s.
+ */
+const EXTRACT_CLIENT_TIMEOUT_MS = 20_000;
+const EXTRACT_CLIENT_TIMEOUT_SEC = EXTRACT_CLIENT_TIMEOUT_MS / 1000;
 
 function createId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -240,7 +248,7 @@ export default function App() {
       }
 
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 9000);
+      const timeoutId = window.setTimeout(() => controller.abort(), EXTRACT_CLIENT_TIMEOUT_MS);
       try {
         const res = await fetch('/api/extract', {
           method: 'POST',
@@ -259,18 +267,23 @@ export default function App() {
           }),
         });
 
-        const data = await res.json();
-        if (!res.ok) {
-          if (data?.status === 'key_not_set' || data?.code === 'GEMINI_API_KEY_NOT_SET') {
+        const parsed = await readApiResponse(res);
+        if (!parsed.ok || !parsed.body) {
+          if (parsed.code === 'GEMINI_API_KEY_NOT_SET') {
             setApiKeyConfigured(false);
           }
-          throw new Error(data?.message || data?.error || 'Extraction request failed');
+          console.error('[BolNote /api/extract] request failed', {
+            status: parsed.status,
+            code: parsed.code,
+            snippet: parsed.snippet,
+          });
+          throw parsed.error ?? new Error('Extraction request failed');
         }
-        return data as AiToolResult;
+        return parsed.body as unknown as AiToolResult;
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           throw new Error(
-            'Extraction timed out after 9 seconds. Tap "Save to Offline Queue Instead" to keep this note safely.'
+            `Extraction timed out after ${EXTRACT_CLIENT_TIMEOUT_SEC} seconds. Tap "Save to Offline Queue Instead" to keep this note safely.`
           );
         }
         throw err;
@@ -285,7 +298,7 @@ export default function App() {
     async (file: File): Promise<AiToolResult> => {
       const { base64, mimeType } = await compressImageFileToDataUrl(file);
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 9000);
+      const timeoutId = window.setTimeout(() => controller.abort(), EXTRACT_CLIENT_TIMEOUT_MS);
       try {
         const res = await fetch('/api/extract-image', {
           method: 'POST',
@@ -301,17 +314,24 @@ export default function App() {
           }),
         });
 
-        const data = await res.json();
-        if (!res.ok) {
-          if (data?.status === 'key_not_set' || data?.code === 'GEMINI_API_KEY_NOT_SET') {
+        const parsed = await readApiResponse(res);
+        if (!parsed.ok || !parsed.body) {
+          if (parsed.code === 'GEMINI_API_KEY_NOT_SET') {
             setApiKeyConfigured(false);
           }
-          throw new Error(data?.message || data?.error || 'Photo extraction failed');
+          console.error('[BolNote /api/extract-image] request failed', {
+            status: parsed.status,
+            code: parsed.code,
+            snippet: parsed.snippet,
+          });
+          throw parsed.error ?? new Error('Photo extraction failed');
         }
-        return data as AiToolResult;
+        return parsed.body as unknown as AiToolResult;
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
-          throw new Error('Photo scan timed out after 9 seconds. Please try a clearer photo.');
+          throw new Error(
+            `Photo scan timed out after ${EXTRACT_CLIENT_TIMEOUT_SEC} seconds. Please try a clearer photo.`
+          );
         }
         throw err;
       } finally {

@@ -34,14 +34,57 @@ import {
   type VisitFieldName,
 } from '../core/types.js';
 
-export const BOLNOTE_FALLBACK_MODELS = [
-  'gemini-4-hydrogen',
+/**
+ * Default model order. `gemini-3.5-flash-lite` answered every live request, while
+ * `gemini-4-hydrogen` never responded (each attempt burned the full per-model timeout),
+ * so the responsive model goes first and hydrogen is kept only as a last resort.
+ */
+export const DEFAULT_BOLNOTE_MODELS = [
   'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
 ] as const;
 
-export type BolnoteModelId = (typeof BOLNOTE_FALLBACK_MODELS)[number];
+export type BolnoteModelId = string;
+
+/**
+ * Model order for a request. `GEMINI_MODEL` (optional) is tried first, followed by the
+ * defaults without duplicates. Resolved per call, not at import time, because the local
+ * server loads `.env` after its imports have been evaluated.
+ */
+export function resolveFallbackModels(
+  envPrimary: string | undefined = process.env.GEMINI_MODEL
+): readonly string[] {
+  const primary = (envPrimary ?? '').trim();
+  if (!primary) return DEFAULT_BOLNOTE_MODELS;
+  return [primary, ...DEFAULT_BOLNOTE_MODELS.filter((m) => m !== primary)];
+}
+
+export const BOLNOTE_FALLBACK_MODELS: readonly string[] = resolveFallbackModels();
 
 export const BOLNOTE_MODEL: BolnoteModelId = BOLNOTE_FALLBACK_MODELS[0];
+
+/** Per-model timeout for text-only prompts (transcripts, corrections). */
+export const TEXT_REQUEST_TIMEOUT_MS = 3_500;
+/** Per-model timeout when audio or an image is attached; live audio calls took 4–7.5 s. */
+export const MEDIA_REQUEST_TIMEOUT_MS = 8_000;
+/**
+ * Total Gemini budget across all models for media requests. Keeps the worst case
+ * (Groq Whisper 3 s + 14 s + local fallback) under the 20 s client timeout.
+ */
+export const MEDIA_TOTAL_BUDGET_MS = 14_000;
+
+export function hasInlineMedia(parts: readonly Part[]): boolean {
+  return parts.some((part) => Boolean(part.inlineData?.data));
+}
+
+/** Explicit overrides win; otherwise media requests get the longer per-model timeout. */
+export function resolveRequestTimeoutMs(
+  parts: readonly Part[],
+  override?: number
+): number {
+  if (typeof override === 'number') return override;
+  return hasInlineMedia(parts) ? MEDIA_REQUEST_TIMEOUT_MS : TEXT_REQUEST_TIMEOUT_MS;
+}
 
 export const ZERO_KEY_HTTP_STATUS = 503 as const;
 
@@ -426,6 +469,8 @@ export interface ResilientGeminiOptions {
   models?: readonly string[];
   retryDelayMs?: number;
   requestTimeoutMs?: number;
+  /** Optional cap on total time spent across all models and retries. */
+  totalBudgetMs?: number;
   maxTransientRetriesPerModel?: number;
   generateContent?: (params: GenerateContentParameters) => Promise<GenerateContentResponse>;
   groqTranscribe?: typeof transcribeAudioWithGroqWhisper;
@@ -533,10 +578,14 @@ export async function generateContentWithModelFallback(
   paramsWithoutModel: Omit<GenerateContentParameters, 'model'>,
   options: ResilientGeminiOptions = {}
 ): Promise<{ response: GenerateContentResponse; modelUsed: string }> {
-  const models = options.models ?? BOLNOTE_FALLBACK_MODELS;
+  const models = options.models ?? resolveFallbackModels();
   const retryDelayMs = options.retryDelayMs ?? 0;
-  const requestTimeoutMs = options.requestTimeoutMs ?? 3_500;
+  const requestTimeoutMs = options.requestTimeoutMs ?? TEXT_REQUEST_TIMEOUT_MS;
   const maxTransientRetries = options.maxTransientRetriesPerModel ?? 0;
+  const deadline =
+    options.totalBudgetMs !== undefined && options.totalBudgetMs > 0
+      ? Date.now() + options.totalBudgetMs
+      : undefined;
 
   const invoke =
     options.generateContent ??
@@ -548,15 +597,26 @@ export async function generateContentWithModelFallback(
 
   let lastError: unknown = new Error('No Gemini models configured for fallback.');
 
-  for (const model of models) {
+  modelLoop: for (const model of models) {
     let currentParams: Omit<GenerateContentParameters, 'model'> = paramsWithoutModel;
     let strippedThinking = false;
 
     for (let attempt = 0; attempt <= maxTransientRetries; attempt++) {
+      let attemptTimeoutMs = requestTimeoutMs;
+      if (deadline !== undefined) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          lastError = new Error(
+            `Gemini fallback budget of ${options.totalBudgetMs}ms exhausted (ETIMEDOUT)`
+          );
+          break modelLoop;
+        }
+        attemptTimeoutMs = attemptTimeoutMs > 0 ? Math.min(attemptTimeoutMs, remainingMs) : remainingMs;
+      }
       try {
         const abortSignal =
-          requestTimeoutMs > 0 && typeof AbortSignal?.timeout === 'function'
-            ? AbortSignal.timeout(requestTimeoutMs)
+          attemptTimeoutMs > 0 && typeof AbortSignal?.timeout === 'function'
+            ? AbortSignal.timeout(attemptTimeoutMs)
             : undefined;
         const callParams: GenerateContentParameters = {
           ...currentParams,
@@ -565,7 +625,7 @@ export async function generateContentWithModelFallback(
             ? { config: { ...currentParams.config, abortSignal } }
             : {}),
         };
-        const response = await withTimeout(invoke(callParams), requestTimeoutMs);
+        const response = await withTimeout(invoke(callParams), attemptTimeoutMs);
         return { response, modelUsed: model };
       } catch (err: unknown) {
         lastError = err;
@@ -1541,6 +1601,13 @@ export async function runResilientBolNoteExtraction(
   let response: GenerateContentResponse;
   let modelUsed: string;
 
+  const hasMedia = hasInlineMedia(params.parts);
+  const cloudOptions: ResilientGeminiOptions = {
+    ...options,
+    requestTimeoutMs: resolveRequestTimeoutMs(params.parts, options.requestTimeoutMs),
+    totalBudgetMs: options.totalBudgetMs ?? (hasMedia ? MEDIA_TOTAL_BUDGET_MS : undefined),
+  };
+
   try {
     const cloudResult = await generateContentWithModelFallback(
       {
@@ -1556,7 +1623,7 @@ export async function runResilientBolNoteExtraction(
           },
         },
       },
-      options
+      cloudOptions
     );
     response = cloudResult.response;
     modelUsed = cloudResult.modelUsed;

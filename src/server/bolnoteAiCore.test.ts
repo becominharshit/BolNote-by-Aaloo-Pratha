@@ -7,8 +7,13 @@ import {
   extractChildVisitWithGemini,
   generateContentWithModelFallback,
   getZeroKeyHttpResponse,
+  MEDIA_REQUEST_TIMEOUT_MS,
+  MEDIA_TOTAL_BUDGET_MS,
   parseHinglishVisitFallback,
+  resolveFallbackModels,
+  resolveRequestTimeoutMs,
   runResilientBolNoteExtraction,
+  TEXT_REQUEST_TIMEOUT_MS,
   transcribeAudioWithGroqWhisper,
   ZeroKeyStartupError,
 } from './bolnoteAiCore.js';
@@ -125,7 +130,8 @@ test('runResilientBolNoteExtraction aborts hanging cloud calls and falls back lo
 
   const elapsedMs = Date.now() - startedAt;
   assert.equal(sawAbortSignal, true);
-  assert.deepEqual(attemptedModels, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  // Responsive flash-lite first; unresponsive gemini-4-hydrogen only as last resort (D-2).
+  assert.deepEqual(attemptedModels, ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
   assert.ok(elapsedMs < 1500, `Expected fast fallback, took ${elapsedMs}ms`);
   assert.equal(result.extractionSource, 'local_fallback');
   assert.equal(result.tool, 'log_child_visit');
@@ -381,4 +387,96 @@ test('extractChildVisitFromImageWithGemini enforces zero-key and WHO guardrails'
     if (origGemini === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = origGemini;
   }
+});
+
+test('resolveFallbackModels puts the responsive model first and honours GEMINI_MODEL override', () => {
+  assert.deepEqual([...resolveFallbackModels('')], ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
+  assert.deepEqual([...resolveFallbackModels(undefined)], ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
+  assert.deepEqual(
+    [...resolveFallbackModels('gemini-custom-pro')],
+    ['gemini-custom-pro', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+  );
+  // Override that is already in the defaults is not duplicated
+  assert.deepEqual(
+    [...resolveFallbackModels(' gemini-4-hydrogen ')],
+    ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+  );
+});
+
+test('resolveRequestTimeoutMs uses ~8 s for audio/image requests and ~3.5 s for text-only', () => {
+  assert.equal(TEXT_REQUEST_TIMEOUT_MS, 3_500);
+  assert.equal(MEDIA_REQUEST_TIMEOUT_MS, 8_000);
+  assert.equal(resolveRequestTimeoutMs([{ text: 'transcript only' }]), 3_500);
+  assert.equal(
+    resolveRequestTimeoutMs([
+      { text: 'listen to audio' },
+      { inlineData: { mimeType: 'audio/webm', data: 'GkXfo59C' } },
+    ]),
+    8_000
+  );
+  assert.equal(
+    resolveRequestTimeoutMs([{ text: 'scan' }, { inlineData: { mimeType: 'image/jpeg', data: '/9j/4AAQ' } }]),
+    8_000
+  );
+  // Empty inline data does not count as media
+  assert.equal(resolveRequestTimeoutMs([{ inlineData: { mimeType: 'audio/webm', data: '' } }]), 3_500);
+  // Explicit overrides always win
+  assert.equal(resolveRequestTimeoutMs([{ inlineData: { mimeType: 'audio/webm', data: 'x' } }], 50), 50);
+  assert.equal(resolveRequestTimeoutMs([{ text: 'x' }], 0), 0);
+});
+
+test('media requests stop at the total Gemini budget and fall back locally (worst case under client timeout)', async () => {
+  assert.ok(
+    3_000 + MEDIA_TOTAL_BUDGET_MS < 20_000,
+    'Groq (3 s) + Gemini media budget must stay below the 20 s client timeout'
+  );
+  const attemptedModels: string[] = [];
+  const startedAt = Date.now();
+
+  const result = await runResilientBolNoteExtraction(
+    {
+      audioBase64: 'GkXfo59C',
+      mimeType: 'audio/webm',
+      transcript: 'Aarav, maa Sunita Devi, wajan 8.5 kilo, THR diya.',
+      roster: SEED_ROSTER,
+    },
+    {
+      parts: [{ text: 'test' }, { inlineData: { mimeType: 'audio/webm', data: 'GkXfo59C' } }],
+      systemInstruction: 'test',
+      tools: [],
+      isKeyConfigured: () => true,
+    },
+    {
+      requestTimeoutMs: 5_000,
+      totalBudgetMs: 120,
+      generateContent: (params) => {
+        attemptedModels.push(params.model);
+        return new Promise(() => {
+          // Hang until the per-attempt timeout (clamped to the remaining budget) fires
+        });
+      },
+    }
+  );
+
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 1_000, `Expected budget to cap total time, took ${elapsedMs}ms`);
+  assert.deepEqual(attemptedModels, ['gemini-3.5-flash-lite'], 'second model skipped once budget is spent');
+  assert.equal(result.extractionSource, 'local_fallback');
+  assert.equal(result.tool, 'log_child_visit');
+});
+
+test('generateContentWithModelFallback returns the first responsive model without trying the next', async () => {
+  const attemptedModels: string[] = [];
+  const { modelUsed } = await generateContentWithModelFallback(
+    { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    {
+      totalBudgetMs: 5_000,
+      generateContent: async (params) => {
+        attemptedModels.push(params.model);
+        return { functionCalls: [] } as unknown as GenerateContentResponse;
+      },
+    }
+  );
+  assert.equal(modelUsed, 'gemini-3.5-flash-lite');
+  assert.deepEqual(attemptedModels, ['gemini-3.5-flash-lite']);
 });
