@@ -97,7 +97,12 @@ export function createApiApp(): express.Express {
       activeDraft?: unknown;
     };
 
-    const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64 : undefined;
+    // Defensive: older clients (and clips already sitting in workers' offline queues) may
+    // send a full data URL instead of raw base64. Gemini rejects that, so strip the header.
+    const audioBase64 =
+      typeof body.audioBase64 === 'string'
+        ? body.audioBase64.replace(/^data:[^,]*,/, '')
+        : undefined;
     const mimeType = typeof body.mimeType === 'string' ? body.mimeType : undefined;
     const transcript = typeof body.transcript === 'string' ? body.transcript : undefined;
     const language =
