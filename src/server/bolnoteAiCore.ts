@@ -13,13 +13,13 @@ import {
   parseNullableNumber,
   sanitizeAgeGroup,
   sanitizeRation,
-} from '../core/guardrails';
+} from '../core/guardrails.js';
 import type {
   AiToolResult,
   ChildVisitDraft,
   RosterChild,
   VisitFieldName,
-} from '../core/types';
+} from '../core/types.js';
 
 export const BOLNOTE_MODEL = 'gemini-4-hydrogen';
 
@@ -141,9 +141,15 @@ export const BOLNOTE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   askClarificationDeclaration,
 ];
 
+const PLACEHOLDER_API_KEYS = new Set([
+  'MY_GEMINI_API_KEY',
+  'your_google_ai_studio_key_here',
+  'YOUR_GEMINI_API_KEY',
+]);
+
 export function isGeminiKeyConfigured(): boolean {
   const key = (process.env.GEMINI_API_KEY ?? '').trim();
-  return key.length > 0 && key !== 'MY_GEMINI_API_KEY';
+  return key.length > 0 && !PLACEHOLDER_API_KEYS.has(key);
 }
 
 function getGenAiClient(): GoogleGenAI {

@@ -1,8 +1,16 @@
 node_modules/
 build/
 dist/
+dist-server/
 coverage/
 .DS_Store
 *.log
-.env*
+*.db
+.env
+.env.local
+.env.*
 !.env.example
+.vercel/
+.netlify/
+
+.vercel
