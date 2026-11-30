@@ -2,6 +2,8 @@ import {
   getLanguageOption,
   isSupportedLanguageId,
   type ChildVisit,
+  type ChildVisitDraft,
+  type GuardrailIssue,
   type QueuedVoiceNote,
   type ReadbackMode,
   type RosterChild,
@@ -10,7 +12,7 @@ import {
 } from '../core/types';
 import { SEED_OFFLINE_QUEUE, SEED_ROSTER, SEED_VISITS } from '../core/seedData';
 
-const KEYS = {
+export const STORAGE_KEYS = {
   VISITS: 'bolnote_visits_v1',
   QUEUE: 'bolnote_offline_queue_v1',
   ROSTER: 'bolnote_roster_v1',
@@ -19,11 +21,57 @@ const KEYS = {
   FORM_OUTPUT_LANGUAGE: 'bolnote_form_output_lang_v1',
   READBACK_MODE: 'bolnote_readback_mode_v1',
   CUSTOM_VOCAB: 'bolnote_custom_vocab_v1',
-};
+} as const;
 
-function safeReadJson<T>(key: string, fallback: T): T {
+const KEYS = STORAGE_KEYS;
+
+export type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
+
+export type StorageWriteError = 'QUOTA_EXCEEDED' | 'STORAGE_ERROR';
+
+export interface StorageWriteResult {
+  ok: boolean;
+  error?: StorageWriteError;
+}
+
+export type OfflineQueueStatus = QueuedVoiceNote['status'] | 'extracted';
+
+export interface OfflineQueueItem extends Omit<QueuedVoiceNote, 'status'> {
+  status: OfflineQueueStatus;
+  /** True when the audio clip is stored in IndexedDB (even with inline base64 stripped). */
+  hasAudio?: boolean;
+}
+
+function getDefaultStorage(): StorageLike | undefined {
   try {
-    const raw = window.localStorage.getItem(key);
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      return (globalThis as unknown as { localStorage?: StorageLike }).localStorage;
+    }
+  } catch {
+    // Restricted storage access
+  }
+  return undefined;
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { name?: unknown; code?: unknown };
+  return (
+    record.name === 'QuotaExceededError' ||
+    record.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    record.code === 22 ||
+    record.code === 1014
+  );
+}
+
+function safeReadJson<T>(key: string, fallback: T, storage?: StorageLike): T {
+  try {
+    const target = storage ?? getDefaultStorage();
+    if (!target) return fallback;
+    const raw = target.getItem(key);
     if (!raw) return fallback;
     return JSON.parse(raw) as T;
   } catch {
@@ -31,28 +79,101 @@ function safeReadJson<T>(key: string, fallback: T): T {
   }
 }
 
-function safeWriteJson<T>(key: string, value: T): void {
+export function safeWriteJson<T>(
+  key: string,
+  value: T,
+  storage?: StorageLike
+): StorageWriteResult {
   try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Ignore storage quota errors gracefully
+    const target = storage ?? getDefaultStorage();
+    if (!target) {
+      return { ok: false, error: 'STORAGE_ERROR' };
+    }
+    target.setItem(key, JSON.stringify(value));
+    return { ok: true };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: isQuotaExceededError(err) ? 'QUOTA_EXCEEDED' : 'STORAGE_ERROR',
+    };
   }
 }
 
-export function loadVisits(): ChildVisit[] {
-  return safeReadJson<ChildVisit[]>(KEYS.VISITS, SEED_VISITS);
+export function stripAudioFromVisit(visit: ChildVisit): ChildVisit {
+  if (!('sourceAudioDataUrl' in visit) || visit.sourceAudioDataUrl === undefined) {
+    return visit;
+  }
+  const { sourceAudioDataUrl: _omitted, ...cleanVisit } = visit;
+  return cleanVisit;
 }
 
-export function saveVisits(visits: ChildVisit[]): void {
-  safeWriteJson(KEYS.VISITS, visits);
+export function createConfirmedVisit(
+  draft: ChildVisitDraft,
+  guardrails: GuardrailIssue[],
+  confirmedAt = new Date().toISOString()
+): ChildVisit {
+  const { sourceAudioDataUrl: _omitted, ...cleanDraft } = draft;
+  return {
+    ...cleanDraft,
+    confirmedAt,
+    guardrailNotes: guardrails.map((g) => g.message_en),
+  };
 }
 
-export function loadOfflineQueue(): QueuedVoiceNote[] {
-  return safeReadJson<QueuedVoiceNote[]>(KEYS.QUEUE, SEED_OFFLINE_QUEUE);
+export function stripAudioFromQueueItem(item: OfflineQueueItem): OfflineQueueItem {
+  const hasAudio = Boolean(item.hasAudio || item.audioDataUrl);
+  const { audioDataUrl: _omitted, ...rest } = item;
+  return hasAudio ? { ...rest, hasAudio: true } : rest;
 }
 
-export function saveOfflineQueue(queue: QueuedVoiceNote[]): void {
-  safeWriteJson(KEYS.QUEUE, queue);
+export function markQueueItemExtracted(
+  queue: OfflineQueueItem[],
+  id: string
+): OfflineQueueItem[] {
+  return queue.map((q) =>
+    q.id === id ? { ...q, status: 'extracted', errorMessage: undefined } : q
+  );
+}
+
+export function restoreQueueItemFromDiscardedDraft(
+  queue: OfflineQueueItem[],
+  sourceQueueId?: string
+): OfflineQueueItem[] {
+  if (!sourceQueueId) return queue;
+  return queue.map((q) =>
+    q.id === sourceQueueId ? { ...q, status: 'queued', errorMessage: undefined } : q
+  );
+}
+
+export function removeQueueItemById(
+  queue: OfflineQueueItem[],
+  id: string
+): OfflineQueueItem[] {
+  return queue.filter((q) => q.id !== id);
+}
+
+export function loadVisits(storage?: StorageLike): ChildVisit[] {
+  return safeReadJson<ChildVisit[]>(KEYS.VISITS, SEED_VISITS, storage);
+}
+
+export function saveVisits(visits: ChildVisit[], storage?: StorageLike): StorageWriteResult {
+  return safeWriteJson(KEYS.VISITS, visits.map(stripAudioFromVisit), storage);
+}
+
+export function loadOfflineQueue(storage?: StorageLike): OfflineQueueItem[] {
+  const items = safeReadJson<OfflineQueueItem[]>(KEYS.QUEUE, SEED_OFFLINE_QUEUE, storage);
+  return items.map((item) => ({
+    ...item,
+    status: item.status === 'syncing' ? 'queued' : item.status,
+    hasAudio: Boolean(item.hasAudio || item.audioDataUrl),
+  }));
+}
+
+export function saveOfflineQueue(
+  queue: OfflineQueueItem[],
+  storage?: StorageLike
+): StorageWriteResult {
+  return safeWriteJson(KEYS.QUEUE, queue.map(stripAudioFromQueueItem), storage);
 }
 
 export function loadRoster(): RosterChild[] {

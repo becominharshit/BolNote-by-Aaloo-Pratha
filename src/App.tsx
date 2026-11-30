@@ -9,6 +9,7 @@ import {
   Globe,
   Mic,
   Plus,
+  RotateCcw,
   X,
 } from 'lucide-react';
 import { AajKiListScreen } from './components/AajKiListScreen';
@@ -29,7 +30,6 @@ import {
   type ChildVisit,
   type ChildVisitDraft,
   type GuardrailIssue,
-  type QueuedVoiceNote,
   type ReadbackMode,
   type RosterChild,
   type SpeechLocale,
@@ -37,7 +37,14 @@ import {
 } from './core/types';
 import { formatFriendlySyncError, readApiResponse } from './utils/errorMessages';
 import {
+  deleteQueueAudio,
+  loadQueueAudio,
+  loadQueueAudioMap,
+  saveQueueAudio,
+} from './utils/audioStore';
+import {
   compressImageFileToDataUrl,
+  createConfirmedVisit,
   extractBase64FromDataUrl,
   loadCustomVocabulary,
   loadFormOutputLanguage,
@@ -45,11 +52,16 @@ import {
   loadReadbackMode,
   loadRoster,
   loadVisits,
+  markQueueItemExtracted,
+  removeQueueItemById,
+  restoreQueueItemFromDiscardedDraft,
   saveCustomVocabulary,
   saveFormOutputLanguage,
   saveOfflineQueue,
   saveReadbackMode,
   saveVisits,
+  type OfflineQueueItem,
+  type StorageWriteResult,
 } from './utils/storage';
 import { speakReadback, stopSpeaking } from './utils/tts';
 
@@ -64,6 +76,23 @@ const EXTRACT_CLIENT_TIMEOUT_SEC = EXTRACT_CLIENT_TIMEOUT_MS / 1000;
 function createId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
+
+const UNDO_DELETE_WINDOW_MS = 5000;
+
+type PendingReplaceAction =
+  | { type: 'sync-item'; item: OfflineQueueItem }
+  | { type: 'extract-next' }
+  | { type: 'fill-manual'; item: OfflineQueueItem };
+
+type PendingUndoDelete =
+  | { kind: 'visit'; visit: ChildVisit; index: number; label: string }
+  | {
+      kind: 'queue';
+      item: OfflineQueueItem;
+      index: number;
+      audioDataUrl?: string;
+      label: string;
+    };
 
 export default function App() {
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('record');
@@ -85,7 +114,8 @@ export default function App() {
   const mobileLangSheetRef = useRef<HTMLDivElement | null>(null);
   const [apiKeyConfigured, setApiKeyConfigured] = useState<boolean | null>(null);
   const [visits, setVisits] = useState<ChildVisit[]>(() => loadVisits());
-  const [queue, setQueue] = useState<QueuedVoiceNote[]>(() => loadOfflineQueue());
+  const [queue, setQueue] = useState<OfflineQueueItem[]>(() => loadOfflineQueue());
+  const [audioUrlMap, setAudioUrlMap] = useState<Record<string, string>>({});
   const [roster] = useState<RosterChild[]>(() => loadRoster());
 
   const [activeDraft, setActiveDraft] = useState<ChildVisitDraft | null>(null);
@@ -97,13 +127,95 @@ export default function App() {
     readbackLangCode?: SpeechLocale;
   } | null>(null);
   const [extractionError, setExtractionError] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [isExtracting, setIsExtracting] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [syncingIds, setSyncingIds] = useState<string[]>([]);
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
+  const [pendingReplaceAction, setPendingReplaceAction] = useState<PendingReplaceAction | null>(
+    null
+  );
+  const [pendingUndoDelete, setPendingUndoDelete] = useState<PendingUndoDelete | null>(null);
+
+  const syncInFlightRef = useRef<boolean>(false);
+  const clarificationQueueIdRef = useRef<string | null>(null);
+  const pendingUndoRef = useRef<PendingUndoDelete | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+  const initialQueueRef = useRef<OfflineQueueItem[]>(queue);
+  const storageBannerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!storageError) return;
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    storageBannerRef.current?.scrollIntoView({
+      behavior: prefersReduced ? 'auto' : 'smooth',
+      block: 'center',
+    });
+  }, [storageError]);
 
   const selectedSpeechLocale: SpeechLocale =
     spokenLangHint === 'auto' ? 'hi-IN' : resolveSpeechLocale(spokenLangHint);
+
+  const reportStorageWriteResult = useCallback(
+    (result: StorageWriteResult, contextLabel: string) => {
+      if (result.ok) {
+        setStorageError(null);
+        return;
+      }
+      setSavedBanner(null);
+      if (result.error === 'QUOTA_EXCEEDED') {
+        setStorageError(
+          `Device storage is full — your previous saved records are safe, but this latest ${contextLabel} could not be saved locally. Export CSV or remove old synced notes to free space.`
+        );
+        return;
+      }
+      setStorageError(
+        `Could not save ${contextLabel} to local browser storage. Please export your list as CSV to avoid losing data.`
+      );
+    },
+    []
+  );
+
+  useEffect(() => {
+    let active = true;
+    const seedQueue = initialQueueRef.current;
+    const ids = seedQueue.map((item) => item.id);
+
+    void (async () => {
+      // Migrate any legacy inline base64 clips out of localStorage into IndexedDB.
+      const legacyItems = seedQueue.filter((item) => Boolean(item.audioDataUrl));
+      const migratedMap: Record<string, string> = {};
+      for (const item of legacyItems) {
+        if (item.audioDataUrl) {
+          const saved = await saveQueueAudio(item.id, item.audioDataUrl);
+          if (saved) {
+            migratedMap[item.id] = item.audioDataUrl;
+          }
+        }
+      }
+
+      const dbMap = await loadQueueAudioMap(ids);
+      if (!active) return;
+
+      const combined = { ...migratedMap, ...dbMap };
+      if (Object.keys(combined).length > 0) {
+        setAudioUrlMap((prev) => ({ ...combined, ...prev }));
+      }
+      if (Object.keys(migratedMap).length > 0) {
+        setQueue((prev) =>
+          prev.map((q) =>
+            migratedMap[q.id] ? { ...q, audioDataUrl: undefined, hasAudio: true } : q
+          )
+        );
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -123,12 +235,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    saveVisits(visits);
-  }, [visits]);
+    reportStorageWriteResult(saveVisits(visits), 'visit update');
+  }, [visits, reportStorageWriteResult]);
 
   useEffect(() => {
-    saveOfflineQueue(queue);
-  }, [queue]);
+    reportStorageWriteResult(saveOfflineQueue(queue), 'offline queue update');
+  }, [queue, reportStorageWriteResult]);
 
   useEffect(() => {
     saveFormOutputLanguage(formOutputLang);
@@ -424,6 +536,10 @@ export default function App() {
     setExtractionError(null);
     setClarificationPrompt(null);
     if (payload.forceNewVisit) {
+      if (activeDraft?.sourceQueueId) {
+        const previousQueueId = activeDraft.sourceQueueId;
+        setQueue((prev) => restoreQueueItemFromDiscardedDraft(prev, previousQueueId));
+      }
       setActiveDraft(null);
       setActiveGuardrails([]);
     }
@@ -447,6 +563,10 @@ export default function App() {
   const handleProcessPhotoInput = async (file: File) => {
     setExtractionError(null);
     setClarificationPrompt(null);
+    if (activeDraft?.sourceQueueId) {
+      const previousQueueId = activeDraft.sourceQueueId;
+      setQueue((prev) => restoreQueueItemFromDiscardedDraft(prev, previousQueueId));
+    }
     setActiveDraft(null);
     setActiveGuardrails([]);
     setIsExtracting(true);
@@ -467,30 +587,42 @@ export default function App() {
     durationSec?: number;
     transcript?: string;
   }) => {
-    const item: QueuedVoiceNote = {
-      id: createId('queue'),
+    const id = createId('queue');
+    const hasAudio = Boolean(payload.audioDataUrl);
+    if (payload.audioDataUrl) {
+      const dataUrl = payload.audioDataUrl;
+      setAudioUrlMap((prev) => ({ ...prev, [id]: dataUrl }));
+      void saveQueueAudio(id, dataUrl);
+    }
+
+    const item: OfflineQueueItem = {
+      id,
       createdAt: new Date().toISOString(),
       durationSec: payload.durationSec ?? 4,
-      audioDataUrl: payload.audioDataUrl,
       mimeType: payload.mimeType,
       transcript: payload.transcript,
       status: 'queued',
+      hasAudio,
     };
     setQueue((prev) => [item, ...prev]);
     setExtractionError(null);
   };
 
   const handleConfirmDraft = (draft: ChildVisitDraft, guardrails: GuardrailIssue[]) => {
-    const newVisit: ChildVisit = {
-      ...draft,
-      confirmedAt: new Date().toISOString(),
-      guardrailNotes: guardrails.map((g) => g.message_en),
-    };
+    const newVisit = createConfirmedVisit(draft, guardrails);
 
     setVisits((prev) => [newVisit, ...prev]);
     if (draft.sourceQueueId) {
-      setQueue((prev) => prev.filter((q) => q.id !== draft.sourceQueueId));
+      const sourceQueueId = draft.sourceQueueId;
+      setQueue((prev) => removeQueueItemById(prev, sourceQueueId));
+      setAudioUrlMap((prev) => {
+        if (!(sourceQueueId in prev)) return prev;
+        const { [sourceQueueId]: _removed, ...rest } = prev;
+        return rest;
+      });
+      void deleteQueueAudio(sourceQueueId);
     }
+    clarificationQueueIdRef.current = null;
     setActiveDraft(null);
     setActiveGuardrails([]);
     setClarificationPrompt(null);
@@ -522,19 +654,41 @@ export default function App() {
     setActiveScreen('record');
   };
 
-  const handleSyncQueueItem = async (item: QueuedVoiceNote) => {
-    setSyncingIds((prev) => [...prev, item.id]);
+  const executeSyncQueueItem = async (
+    item: OfflineQueueItem,
+    opts?: { replaceActiveDraft?: boolean }
+  ) => {
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+
+    if (opts?.replaceActiveDraft) {
+      if (activeDraft?.sourceQueueId && activeDraft.sourceQueueId !== item.id) {
+        const previousQueueId = activeDraft.sourceQueueId;
+        setQueue((prev) => restoreQueueItemFromDiscardedDraft(prev, previousQueueId));
+      }
+      setActiveDraft(null);
+      setActiveGuardrails([]);
+      setClarificationPrompt(null);
+    }
+
+    setSyncingIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
     setQueue((prev) =>
       prev.map((q) => (q.id === item.id ? { ...q, status: 'syncing', errorMessage: undefined } : q))
     );
+
     try {
+      const resolvedAudioDataUrl =
+        item.audioDataUrl ?? audioUrlMap[item.id] ?? (await loadQueueAudio(item.id));
       const result = await callExtractApi({
-        audioDataUrl: item.audioDataUrl,
+        audioDataUrl: resolvedAudioDataUrl,
         mimeType: item.mimeType,
         transcript: item.transcript,
         draftContext: null,
       });
-      setQueue((prev) => prev.filter((q) => q.id !== item.id));
+
+      // Keep the item in the queue marked 'extracted' until the worker confirms the draft.
+      setQueue((prev) => markQueueItemExtracted(prev, item.id));
+      clarificationQueueIdRef.current = result.tool === 'ask_clarification' ? item.id : null;
       applyAiResultToWorkspace(result, {
         transcript: item.transcript,
         sourceQueueId: item.id,
@@ -548,24 +702,201 @@ export default function App() {
       );
     } finally {
       setSyncingIds((prev) => prev.filter((id) => id !== item.id));
+      syncInFlightRef.current = false;
     }
   };
 
-  const handleSyncAll = async () => {
-    for (const item of queue) {
-      await handleSyncQueueItem(item);
-      // Stop after opening first extracted item into confirmation screen so worker reviews cleanly
-      break;
+  const openManualDraftFromQueue = async (
+    item: OfflineQueueItem,
+    opts?: { replaceActiveDraft?: boolean }
+  ) => {
+    if (opts?.replaceActiveDraft && activeDraft?.sourceQueueId && activeDraft.sourceQueueId !== item.id) {
+      const previousQueueId = activeDraft.sourceQueueId;
+      setQueue((prev) => restoreQueueItemFromDiscardedDraft(prev, previousQueueId));
     }
-  };
-
-  const handleFillManuallyFromQueue = (item: QueuedVoiceNote) => {
+    const resolvedAudioDataUrl =
+      item.audioDataUrl ?? audioUrlMap[item.id] ?? (await loadQueueAudio(item.id));
     handleStartManualDraft({
       transcript: item.transcript,
-      sourceAudioDataUrl: item.audioDataUrl,
+      sourceAudioDataUrl: resolvedAudioDataUrl,
       sourceQueueId: item.id,
       ration_given: 'UNKNOWN',
     });
+  };
+
+  const handleSyncQueueItem = (item: OfflineQueueItem) => {
+    if (syncInFlightRef.current) return;
+    if (activeDraft) {
+      setPendingReplaceAction({ type: 'sync-item', item });
+      return;
+    }
+    void executeSyncQueueItem(item);
+  };
+
+  const handleExtractNext = () => {
+    if (syncInFlightRef.current || queue.length === 0) return;
+    if (activeDraft) {
+      setPendingReplaceAction({ type: 'extract-next' });
+      return;
+    }
+    const nextItem = queue.find((q) => q.status === 'queued' || q.status === 'error') ?? queue[0];
+    if (nextItem) {
+      void executeSyncQueueItem(nextItem);
+    }
+  };
+
+  const handleFillManuallyFromQueue = (item: OfflineQueueItem) => {
+    if (syncInFlightRef.current) return;
+    if (activeDraft) {
+      setPendingReplaceAction({ type: 'fill-manual', item });
+      return;
+    }
+    void openManualDraftFromQueue(item);
+  };
+
+  const handleConfirmReplaceDraft = () => {
+    const action = pendingReplaceAction;
+    setPendingReplaceAction(null);
+    if (!action) return;
+
+    if (action.type === 'sync-item') {
+      void executeSyncQueueItem(action.item, { replaceActiveDraft: true });
+      return;
+    }
+    if (action.type === 'extract-next') {
+      const nextItem =
+        queue.find((q) => q.status === 'queued' || q.status === 'error') ?? queue[0];
+      if (nextItem) {
+        void executeSyncQueueItem(nextItem, { replaceActiveDraft: true });
+      }
+      return;
+    }
+    void openManualDraftFromQueue(action.item, { replaceActiveDraft: true });
+  };
+
+  const commitPendingUndoDeletion = useCallback((pending: PendingUndoDelete | null) => {
+    if (undoTimerRef.current) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    if (pending?.kind === 'queue') {
+      const deletedId = pending.item.id;
+      setAudioUrlMap((prev) => {
+        if (!(deletedId in prev)) return prev;
+        const { [deletedId]: _removed, ...rest } = prev;
+        return rest;
+      });
+      void deleteQueueAudio(deletedId);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current) {
+        window.clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = null;
+      }
+      if (pendingUndoRef.current?.kind === 'queue') {
+        void deleteQueueAudio(pendingUndoRef.current.item.id);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingReplaceAction) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setPendingReplaceAction(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingReplaceAction]);
+
+  const scheduleUndoDeletion = useCallback(
+    (entry: PendingUndoDelete) => {
+      if (pendingUndoRef.current) {
+        commitPendingUndoDeletion(pendingUndoRef.current);
+      }
+      pendingUndoRef.current = entry;
+      setPendingUndoDelete(entry);
+      undoTimerRef.current = window.setTimeout(() => {
+        const current = pendingUndoRef.current;
+        pendingUndoRef.current = null;
+        setPendingUndoDelete(null);
+        commitPendingUndoDeletion(current);
+      }, UNDO_DELETE_WINDOW_MS);
+    },
+    [commitPendingUndoDeletion]
+  );
+
+  const handleDeleteQueueItem = (id: string) => {
+    const index = queue.findIndex((q) => q.id === id);
+    if (index === -1) return;
+    const item = queue[index];
+    const audioDataUrl = item.audioDataUrl ?? audioUrlMap[id];
+    setQueue((prev) => prev.filter((q) => q.id !== id));
+    scheduleUndoDeletion({
+      kind: 'queue',
+      item,
+      index,
+      audioDataUrl,
+      label: item.transcript
+        ? `Removed queued note "${item.transcript.slice(0, 28)}${item.transcript.length > 28 ? '…' : ''}"`
+        : 'Removed queued voice note',
+    });
+  };
+
+  const handleDeleteVisit = (id: string) => {
+    const index = visits.findIndex((v) => v.id === id);
+    if (index === -1) return;
+    const visit = visits[index];
+    setVisits((prev) => prev.filter((v) => v.id !== id));
+    scheduleUndoDeletion({
+      kind: 'visit',
+      visit,
+      index,
+      label: `Removed "${visit.child_name || 'visit'}" from Aaj ki List`,
+    });
+  };
+
+  const handleUndoDelete = () => {
+    if (undoTimerRef.current) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    const pending = pendingUndoRef.current;
+    pendingUndoRef.current = null;
+    setPendingUndoDelete(null);
+    if (!pending) return;
+
+    if (pending.kind === 'visit') {
+      setVisits((prev) => {
+        if (prev.some((v) => v.id === pending.visit.id)) return prev;
+        const next = [...prev];
+        next.splice(Math.min(pending.index, next.length), 0, pending.visit);
+        return next;
+      });
+      return;
+    }
+
+    if (pending.audioDataUrl) {
+      const restoredUrl = pending.audioDataUrl;
+      setAudioUrlMap((prev) => ({ ...prev, [pending.item.id]: restoredUrl }));
+    }
+    setQueue((prev) => {
+      if (prev.some((q) => q.id === pending.item.id)) return prev;
+      const next = [...prev];
+      next.splice(Math.min(pending.index, next.length), 0, pending.item);
+      return next;
+    });
+  };
+
+  const handleDismissUndoToast = () => {
+    const pending = pendingUndoRef.current;
+    pendingUndoRef.current = null;
+    setPendingUndoDelete(null);
+    commitPendingUndoDeletion(pending);
   };
 
   const handleExportCsv = () => {
@@ -904,7 +1235,7 @@ export default function App() {
           </AnimatePresence>
 
       {/* Main Content Workspace */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-24 md:pb-12 space-y-5">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-28 md:pb-14 space-y-5">
         {/* Zero-Key Startup Compliance Banner (scrolls naturally to respect 15% mobile sticky cap) */}
         {apiKeyConfigured === false && (
           <div
@@ -935,6 +1266,42 @@ export default function App() {
           </div>
         )}
 
+        {/* Local Storage Full / Persistence Error Banner */}
+        {storageError && (
+          <div
+            ref={storageBannerRef}
+            role="alert"
+            data-testid="storage-error-banner"
+            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-red-50 border border-red-300 text-xs sm:text-sm text-red-950"
+          >
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <AlertTriangle
+                className="w-4 h-4 shrink-0 mt-0.5 text-red-700"
+                aria-hidden="true"
+              />
+              <span className="leading-relaxed">{storageError}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                disabled={visits.length === 0}
+                className="min-h-[36px] px-3 py-1 rounded-lg bg-white border border-red-300 text-red-900 text-xs font-semibold hover:bg-red-100/60 whitespace-nowrap disabled:opacity-50 cursor-pointer"
+              >
+                Export CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => setStorageError(null)}
+                aria-label="Dismiss storage warning"
+                className="min-h-[36px] min-w-[36px] rounded-lg text-red-800 hover:bg-red-100 inline-flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {activeScreen === 'record' && (
           <RecordConfirmScreen
             isOffline={isOffline}
@@ -962,25 +1329,40 @@ export default function App() {
             onConfirmDraft={handleConfirmDraft}
             onDiscardDraft={() => {
               handleStopSpeaking();
+              if (activeDraft?.sourceQueueId) {
+                const discardedQueueId = activeDraft.sourceQueueId;
+                setQueue((prev) => restoreQueueItemFromDiscardedDraft(prev, discardedQueueId));
+                if (clarificationQueueIdRef.current === discardedQueueId) {
+                  clarificationQueueIdRef.current = null;
+                }
+              }
               setActiveDraft(null);
               setActiveGuardrails([]);
               setClarificationPrompt(null);
             }}
             onStartManualDraft={handleStartManualDraft}
-            onDismissClarification={() => setClarificationPrompt(null)}
+            onDismissClarification={() => {
+              if (clarificationQueueIdRef.current) {
+                const queueId = clarificationQueueIdRef.current;
+                clarificationQueueIdRef.current = null;
+                setQueue((prev) => restoreQueueItemFromDiscardedDraft(prev, queueId));
+              }
+              setClarificationPrompt(null);
+            }}
           />
         )}
 
         {activeScreen === 'pending' && (
           <PendingSyncScreen
             queue={queue}
+            audioUrlMap={audioUrlMap}
             isOffline={isOffline}
             apiKeyConfigured={apiKeyConfigured}
             syncingIds={syncingIds}
             onSyncItem={handleSyncQueueItem}
-            onSyncAll={handleSyncAll}
+            onExtractNext={handleExtractNext}
             onFillManually={handleFillManuallyFromQueue}
-            onDeleteItem={(id) => setQueue((prev) => prev.filter((q) => q.id !== id))}
+            onDeleteItem={handleDeleteQueueItem}
             onGoToRecord={() => setActiveScreen('record')}
           />
         )}
@@ -989,29 +1371,141 @@ export default function App() {
           <AajKiListScreen
             visits={visits}
             onExportCsv={handleExportCsv}
-            onDeleteVisit={(id) => setVisits((prev) => prev.filter((v) => v.id !== id))}
+            onDeleteVisit={handleDeleteVisit}
             onGoToRecord={() => setActiveScreen('record')}
           />
         )}
       </main>
 
-      {/* Floating Save Confirmation Toast (prevents layout shift) */}
-      {savedBanner && (
-        <div
-          role="status"
-          data-testid="saved-toast"
-          className="fixed bottom-20 md:bottom-6 right-4 left-4 md:left-auto md:max-w-md z-50 flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-teal-50 border border-teal-200 text-xs sm:text-sm font-medium text-teal-950 shadow-lg shadow-slate-900/10"
-        >
-          <span>{savedBanner}</span>
-          <button
-            type="button"
-            onClick={() => setActiveScreen('summary')}
-            className="text-xs font-semibold text-teal-800 underline underline-offset-2 whitespace-nowrap cursor-pointer"
+      {/* Floating Toasts Stack (clears mobile bottom nav cleanly) */}
+      <div className="fixed bottom-20 md:bottom-6 right-4 left-4 md:left-auto md:w-full md:max-w-md z-50 flex flex-col gap-2 pointer-events-none">
+        <AnimatePresence>
+          {pendingUndoDelete && (
+            <m.div
+              key="undo-delete-toast"
+              role="status"
+              aria-live="polite"
+              data-testid="undo-delete-toast"
+              initial={{ opacity: 0, y: 10, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 6, scale: 0.98 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="pointer-events-auto flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-slate-900 border border-slate-800 text-xs sm:text-sm font-medium text-white shadow-xl shadow-slate-900/20"
+            >
+              <span className="min-w-0 truncate">{pendingUndoDelete.label}</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="undo-delete-btn"
+                  onClick={handleUndoDelete}
+                  className="min-h-[36px] px-3 py-1 rounded-lg bg-teal-400 hover:bg-teal-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-[0.98] motion-reduce:active:scale-100 transition-colors motion-reduce:transition-none cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDismissUndoToast}
+                  aria-label="Dismiss undo notification"
+                  className="min-h-[36px] min-w-[36px] rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 inline-flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+            </m.div>
+          )}
+
+          {savedBanner && (
+            <m.div
+              key="saved-toast"
+              role="status"
+              data-testid="saved-toast"
+              initial={{ opacity: 0, y: 10, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 6, scale: 0.98 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="pointer-events-auto flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-teal-50 border border-teal-200 text-xs sm:text-sm font-medium text-teal-950 shadow-lg shadow-slate-900/10"
+            >
+              <span>{savedBanner}</span>
+              <button
+                type="button"
+                onClick={() => setActiveScreen('summary')}
+                className="text-xs font-semibold text-teal-800 underline underline-offset-2 whitespace-nowrap cursor-pointer"
+              >
+                View Aaj ki List
+              </button>
+            </m.div>
+          )}
+        </AnimatePresence>
+      </div>
+
+      {/* Replace Unconfirmed Draft Confirmation Modal */}
+      <AnimatePresence>
+        {pendingReplaceAction && activeDraft && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="replace-draft-title"
+            data-testid="replace-draft-modal"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs"
           >
-            View Aaj ki List
-          </button>
-        </div>
-      )}
+            <m.div
+              initial={{ opacity: 0, y: 8, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 4, scale: 0.97 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="w-full max-w-md bg-white border border-black/[0.08] squircle-card p-5 space-y-4 shadow-xl"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <span className="w-9 h-9 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 flex items-center justify-center shrink-0">
+                    <AlertTriangle className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <div>
+                    <h2 id="replace-draft-title" className="text-base font-bold text-slate-900">
+                      Replace unsaved draft?
+                    </h2>
+                    <p className="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed">
+                      You have an unconfirmed draft for{' '}
+                      <strong className="text-slate-900">
+                        {activeDraft.child_name || 'this child'}
+                      </strong>
+                      . Continuing will replace that draft in the Record workspace.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingReplaceAction(null)}
+                  aria-label="Close confirmation dialog"
+                  className="min-h-[36px] min-w-[36px] rounded-lg text-slate-500 hover:bg-slate-100 inline-flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  data-testid="replace-draft-cancel"
+                  onClick={() => setPendingReplaceAction(null)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs sm:text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  Keep Current Draft
+                </button>
+                <button
+                  type="button"
+                  data-testid="replace-draft-confirm"
+                  onClick={handleConfirmReplaceDraft}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  Replace &amp; Continue
+                </button>
+              </div>
+            </m.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* Village Words Custom Vocabulary Modal */}
       <AnimatePresence>
